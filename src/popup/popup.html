@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>B站跳恰饭 · BiliSkip</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="header">
+      <div class="brand">
+        <img class="brand-logo" src="icons/icon128.png" alt="B站跳恰饭" />
+        <div>
+          <h1>B站跳恰饭</h1>
+          <p class="subtitle">BiliSkip · 纯端侧离线跳过</p>
+        </div>
+      </div>
+      <label class="switch" title="启用/暂停扩展">
+        <input id="toggle-enabled" type="checkbox" />
+        <span class="slider"></span>
+      </label>
+    </header>
+
+    <section class="card hero-card" id="video-card">
+      <div class="card-row">
+        <span class="status-pill" id="status-pill">
+          <span class="status-dot" id="status-dot"></span>
+          <span id="status-text">未在视频页</span>
+        </span>
+        <button id="btn-reanalyze" class="btn-icon" type="button" title="重新扫描当前视频">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none">
+            <path
+              d="M21 12a9 9 0 1 1-2.64-6.36M21 4v5h-5"
+              stroke="currentColor"
+              stroke-width="2.2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <span>重扫</span>
+        </button>
+      </div>
+
+      <div class="video-title" id="video-title">打开任意 B 站视频即可自动识别</div>
+      <div class="video-summary" id="video-summary"></div>
+
+      <div id="segments-list" class="segments-list"></div>
+    </section>
+
+    <section class="card controls-card">
+      <div class="control-row">
+        <div class="control-label">
+          <span class="control-title">自动跳过恰饭</span>
+          <span class="control-desc">关闭后仅在进度条标记黄条</span>
+        </div>
+        <label class="switch switch--sm">
+          <input id="toggle-autoskip" type="checkbox" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="control-col">
+        <div class="control-row control-row--tight">
+          <span class="control-title">识别模式</span>
+          <span class="mode-badge" id="mode-badge">均衡</span>
+        </div>
+        <div class="segmented" id="sensitivity-group" role="radiogroup" aria-label="识别模式">
+          <button type="button" class="seg-btn" data-mode="conservative">保守</button>
+          <button type="button" class="seg-btn is-active" data-mode="balanced">均衡</button>
+          <button type="button" class="seg-btn" data-mode="aggressive">激进</button>
+        </div>
+        <div class="mode-hint" id="mode-hint">兼顾召回与极低误切，适合大多数视频（推荐）</div>
+      </div>
+    </section>
+
+    <section class="card stats-card">
+      <div class="card-row card-row--tight">
+        <span class="section-label">本地使用统计</span>
+        <button id="btn-reset-stats" class="btn-text" type="button">清零</button>
+      </div>
+      <div class="stats-grid">
+        <div class="stat-cell">
+          <div class="stat-val" id="stat-scanned">0</div>
+          <div class="stat-lbl">已扫视频</div>
+        </div>
+        <div class="stat-cell">
+          <div class="stat-val" id="stat-skipped">0</div>
+          <div class="stat-lbl">自动跳过</div>
+        </div>
+        <div class="stat-cell">
+          <div class="stat-val" id="stat-undo">0%</div>
+          <div class="stat-lbl">撤销率</div>
+        </div>
+        <div class="stat-cell">
+          <div class="stat-val stat-val--accent" id="stat-saved">0s</div>
+          <div class="stat-lbl">累计省时</div>
+        </div>
+      </div>
+    </section>
+
+    <details class="advanced-drawer" id="advanced-drawer">
+      <summary class="advanced-summary">
+        <span>高级与开发者选项</span>
+        <svg class="chevron" width="13" height="13" viewBox="0 0 24 24" fill="none">
+          <path
+            d="M6 9l6 6 6-6"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+      </summary>
+
+      <div class="advanced-body">
+        <div class="meta-grid" id="meta-grid"></div>
+
+        <div class="adv-settings">
+          <label class="adv-row">
+            <span>端侧 ONNX 神经网络推理</span>
+            <label class="switch switch--sm">
+              <input id="toggle-onnx" type="checkbox" />
+              <span class="slider"></span>
+            </label>
+          </label>
+
+          <label class="adv-row">
+            <span>弹幕坐标与回声融合</span>
+            <label class="switch switch--sm">
+              <input id="toggle-danmaku" type="checkbox" />
+              <span class="slider"></span>
+            </label>
+          </label>
+
+          <label class="adv-row">
+            <span>评论区空降坐标校准</span>
+            <label class="switch switch--sm">
+              <input id="toggle-comment" type="checkbox" />
+              <span class="slider"></span>
+            </label>
+          </label>
+
+          <label class="adv-row">
+            <span>Chrome 内置 AI 增强（海外可用）</span>
+            <label class="switch switch--sm">
+              <input id="toggle-chromeai" type="checkbox" />
+              <span class="slider"></span>
+            </label>
+          </label>
+        </div>
+
+        <button id="btn-open-collector" class="btn-collector" type="button">
+          打开训练数据采集台（开发者）
+        </button>
+      </div>
+    </details>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

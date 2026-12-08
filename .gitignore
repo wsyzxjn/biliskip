@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.venv/
+.DS_Store
+__pycache__/
+*.pyc
+*.log
+*.zip
+training/data/
+training/checkpoints/
+training/base_cache/
+models/*-fp32.onnx
+models/_tok_tmp/

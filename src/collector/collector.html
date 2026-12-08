@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>B站跳恰饭 (BiliSkip) · 训练数据采集台</title>
+    <link rel="stylesheet" href="collector.css" />
+  </head>
+  <body>
+    <div class="container">
+      <header class="topbar">
+        <div>
+          <h1>B站跳恰饭 · 训练数据采集台</h1>
+          <p class="subtitle">
+            直接复用当前 Chrome 的 B站登录态 · 零抄 Cookie · 弹幕自蒸馏自动打标 · 断点续采持久化在本地
+          </p>
+        </div>
+        <div id="login-badge" class="badge badge--warn">正在检测 B站登录态...</div>
+      </header>
+
+      <section class="stats-grid">
+        <div class="stat-card">
+          <div class="stat-label">已采集总视频</div>
+          <div id="stat-total" class="stat-val">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">恰饭正样本</div>
+          <div id="stat-pos" class="stat-val stat-val--amber">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">纯净负样本</div>
+          <div id="stat-neg" class="stat-val stat-val--green">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">总字幕句数</div>
+          <div id="stat-cues" class="stat-val">0</div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>采集配置</h2>
+        <div class="form-grid">
+          <label class="checkbox-row">
+            <input id="chk-auto" type="checkbox" checked />
+            <span>自动扫描 B站热门 + 知识/科技/数码/影视/生活/美食/汽车分区榜</span>
+          </label>
+
+          <label class="checkbox-row">
+            <input id="chk-bsb" type="checkbox" checked />
+            <span>优先使用社区标注（<code>bsb.prts.cc</code>）作精准训练教师，未命中回退弹幕自蒸馏（日常看视频仍 100% 纯离线）</span>
+          </label>
+
+          <div class="inline-fields">
+            <label class="field">
+              <span>本次目标新增视频数</span>
+              <input id="inp-target" type="number" min="5" max="1000" value="150" />
+            </label>
+            <label class="field">
+              <span>纯净无广样本占比 (%)</span>
+              <input id="inp-neg-pct" type="number" min="0" max="50" value="30" />
+            </label>
+            <label class="field">
+              <span>请求间隔 (ms，礼貌限速)</span>
+              <input id="inp-delay" type="number" min="500" max="5000" step="100" value="900" />
+            </label>
+          </div>
+
+          <label class="field">
+            <span>社区标注 API 地址（可选，支持任何 SponsorBlock 兼容接口）</span>
+            <input id="inp-bsb-url" type="text" value="https://bsb.prts.cc/api" />
+          </label>
+
+          <label class="field">
+            <div class="field-header">
+              <span>附加 UP 主 UID / 空间链接 / 指定 BV 号（每个 UP 主自动限采最多 12 条防偏科）</span>
+              <button id="btn-fill-diverse" type="button" class="btn btn--secondary btn--mini">
+                一键填入多分区 UP 主（科技/数码/科普/影视/美食/生活）
+              </button>
+            </div>
+            <textarea
+              id="inp-custom"
+              rows="3"
+              placeholder="例如：946974（影视飓风）  25876945（极客湾）  1532165（差评君）  或直接粘贴主页/视频链接"
+            ></textarea>
+          </label>
+
+          <div class="csv-row">
+            <label class="btn btn--secondary" for="inp-csv">导入旧版 sponsorTimes.csv（可选）</label>
+            <input id="inp-csv" type="file" accept=".csv,text/csv" hidden />
+            <span id="csv-status" class="muted">未导入 CSV，将使用内置「弹幕自蒸馏 + 热评锚点」自动标注</span>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button id="btn-start" type="button" class="btn btn--primary">开始采集</button>
+          <button id="btn-stop" type="button" class="btn btn--danger" disabled>停止采集</button>
+          <button id="btn-export" type="button" class="btn btn--accent">导出 bsb_dataset.jsonl</button>
+          <button id="btn-clear" type="button" class="btn btn--ghost">清空已采数据</button>
+        </div>
+
+        <div class="progress-wrap">
+          <div class="progress-bar"><div id="progress-fill" class="progress-fill"></div></div>
+          <div id="progress-text" class="muted">就绪</div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>实时采集日志</h2>
+        <pre id="log-box" class="log-box">等待开始...</pre>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>已采集样本预览（最新 100 条）</h2>
+          <span class="muted">导出后放入 <code>training/data/bsb_dataset.jsonl</code> 即可直接微调</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>BV 号</th>
+                <th>视频标题</th>
+                <th>类型</th>
+                <th>标注区间</th>
+                <th>字幕句数</th>
+                <th>来源</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="samples-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <script type="module" src="collector.js"></script>
+  </body>
+</html>
