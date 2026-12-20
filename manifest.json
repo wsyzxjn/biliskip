@@ -48,7 +48,7 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["models/*", "ort/*", "worker.js"],
+      "resources": ["models/*", "ort/*"],
       "matches": ["https://www.bilibili.com/*"]
     }
   ]

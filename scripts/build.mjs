@@ -1,5 +1,5 @@
 import * as esbuild from 'esbuild';
-import { cpSync, mkdirSync, rmSync, existsSync } from 'node:fs';
+import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -7,20 +7,38 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, '..');
 const distDir = resolve(rootDir, 'dist');
 const isWatch = process.argv.includes('--watch');
+const isRelease = process.argv.includes('--release');
 
 function copyStaticAssets() {
   mkdirSync(distDir, { recursive: true });
   cpSync(resolve(rootDir, 'manifest.json'), resolve(distDir, 'manifest.json'));
   cpSync(resolve(rootDir, 'src/content/content.css'), resolve(distDir, 'content.css'));
-  cpSync(resolve(rootDir, 'src/popup/popup.html'), resolve(distDir, 'popup.html'));
+  const popupHtmlSrc = readFileSync(resolve(rootDir, 'src/popup/popup.html'), 'utf8');
+  const popupHtmlOut = isRelease
+    ? popupHtmlSrc.replace(/\s*<button id="btn-open-collector"[\s\S]*?<\/button>\s*/m, '\n      ')
+    : popupHtmlSrc;
+  writeFileSync(resolve(distDir, 'popup.html'), popupHtmlOut, 'utf8');
   cpSync(resolve(rootDir, 'src/popup/popup.css'), resolve(distDir, 'popup.css'));
-  cpSync(resolve(rootDir, 'src/collector/collector.html'), resolve(distDir, 'collector.html'));
-  cpSync(resolve(rootDir, 'src/collector/collector.css'), resolve(distDir, 'collector.css'));
+  if (!isRelease) {
+    cpSync(resolve(rootDir, 'src/collector/collector.html'), resolve(distDir, 'collector.html'));
+    cpSync(resolve(rootDir, 'src/collector/collector.css'), resolve(distDir, 'collector.css'));
+  }
   cpSync(resolve(rootDir, 'src/offscreen/offscreen.html'), resolve(distDir, 'offscreen.html'));
 
   const iconsDir = resolve(rootDir, 'icons');
   if (existsSync(iconsDir)) {
-    cpSync(iconsDir, resolve(distDir, 'icons'), { recursive: true });
+    const distIconsDir = resolve(distDir, 'icons');
+    if (isRelease) {
+      mkdirSync(distIconsDir, { recursive: true });
+      for (const iconFile of ['icon16.png', 'icon48.png', 'icon128.png']) {
+        const srcIcon = resolve(iconsDir, iconFile);
+        if (existsSync(srcIcon)) {
+          cpSync(srcIcon, resolve(distIconsDir, iconFile));
+        }
+      }
+    } else {
+      cpSync(iconsDir, distIconsDir, { recursive: true });
+    }
   }
 
   const modelsDir = resolve(rootDir, 'models');
@@ -42,7 +60,7 @@ function copyStaticAssets() {
 
 const commonOptions = {
   bundle: true,
-  sourcemap: true,
+  sourcemap: !isRelease,
   target: ['chrome120'],
   logLevel: 'info',
 };
@@ -78,12 +96,16 @@ const builds = [
     outfile: resolve(distDir, 'popup.js'),
     format: 'esm',
   },
-  {
-    ...commonOptions,
-    entryPoints: [resolve(rootDir, 'src/collector/collector.ts')],
-    outfile: resolve(distDir, 'collector.js'),
-    format: 'esm',
-  },
+  ...(!isRelease
+    ? [
+        {
+          ...commonOptions,
+          entryPoints: [resolve(rootDir, 'src/collector/collector.ts')],
+          outfile: resolve(distDir, 'collector.js'),
+          format: 'esm',
+        },
+      ]
+    : []),
 ];
 
 async function run() {

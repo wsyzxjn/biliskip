@@ -337,9 +337,12 @@ async function initPopup(): Promise<void> {
     window.setTimeout(() => void refreshState(), 400);
   });
 
-  $<HTMLButtonElement>('btn-open-collector').addEventListener('click', () => {
-    void chrome.tabs.create({ url: chrome.runtime.getURL('collector.html') });
-  });
+  const collectorBtn = document.getElementById('btn-open-collector');
+  if (collectorBtn) {
+    collectorBtn.addEventListener('click', () => {
+      void chrome.tabs.create({ url: chrome.runtime.getURL('collector.html') });
+    });
+  }
 
   $<HTMLButtonElement>('btn-reset-stats').addEventListener('click', async () => {
     const fresh = (await chrome.runtime.sendMessage({
