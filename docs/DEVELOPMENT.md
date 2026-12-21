@@ -131,3 +131,23 @@ npm run install:bililoader
 ```
 
 更多训练细节可参考 [training/TRAINING_GUIDE.md](../training/TRAINING_GUIDE.md)。
+
+---
+
+## 5. 自动发版 CI（GitHub Release & Chrome Web Store）
+
+仓库内置 `.github/workflows/release.yml`，推送 `v*` 标签或手动触发 `workflow_dispatch` 时会自动完成：
+
+1. 校验 `manifest.json`、`package.json`、`src/bililoader/manifest.json` 与 Git 标签版本一致；
+2. 执行 `npm ci`、`npm run typecheck`、`npm test` 与 `npm run build:store`，校验无 `.map` / `collector.*` 泄漏后打包 `biliskip-vX.Y.Z-chrome.zip`；
+3. 推送 `v*` 标签时自动创建/更新 GitHub Release 并附带 Chrome 扩展压缩包（含 `-` 后缀的预发布标签自动标记为 Prerelease 且跳过商店提交）；
+4. 稳定版 `v*` 标签（或手动触发勾选 `publish_cws`）通过 Chrome Web Store API v2 自动上传并提交审核（未配置商店凭据时仅在标签构建中提示并跳过，不影响 GitHub Release）。
+
+### 首次启用 Chrome Web Store 自动发布步骤
+
+1. 在 Chrome Developer Dashboard 手动上传首个 ZIP（例如 `biliskip-v0.4.0-chrome.zip`），填写完商店资料、权限说明与隐私声明后取得扩展 ID（`CWS_EXTENSION_ID`）与发布者 ID（`CWS_PUBLISHER_ID`）。
+2. 在 Google Cloud Console 启用 **Chrome Web Store API**，创建一个 Service Account 并下载 JSON 密钥；在 Chrome Developer Dashboard → **Account** 中将该 Service Account 邮箱添加为发布者权限账号。
+3. 在 GitHub 仓库 **Settings → Secrets and variables → Actions** 中配置：
+   - Variables（或 Secrets）：`CWS_EXTENSION_ID`、`CWS_PUBLISHER_ID`
+   - Secret：`CWS_SERVICE_ACCOUNT_JSON`（完整的 Service Account JSON 内容）
+4. 之后每次推送新版本标签（如 `git tag -s v0.4.1 && git push origin main v0.4.1`），CI 即自动发布 GitHub Release 并提交 Chrome Web Store 审核；也可用 Actions 手动触发选择 `default`（过审自动发布）/ `staged`（过审暂存待手动放行）/ `upload-only`（仅上传草稿）。
