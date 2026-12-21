@@ -11,12 +11,21 @@ export interface LastSkipRecord {
   fromTime: number;
 }
 
+export interface EvaluateOptions {
+  duration?: number;
+  now?: number;
+}
+
+const SKIP_COOLDOWN_MS = 1500;
+const SEGMENT_END_MARGIN_SEC = 1.2;
+
 /**
- * Pure state machine managing auto-skip decisions, anti-loop protection, and undo behavior.
+ * Pure state machine managing auto-skip decisions, seek-jitter cooldown, and undo/ignore behavior.
+ * Always skips enabled segments (including on replay or seeking back) unless explicitly ignored.
  */
 export class SkipController {
   private segments: AdSegment[] = [];
-  private skippedIds = new Set<string>();
+  private lastSkipAt = new Map<string, number>();
   private ignoredIds = new Set<string>();
   private lastSkip: LastSkipRecord | null = null;
 
@@ -32,7 +41,7 @@ export class SkipController {
 
   reset(): void {
     this.segments = [];
-    this.skippedIds.clear();
+    this.lastSkipAt.clear();
     this.ignoredIds.clear();
     this.lastSkip = null;
   }
@@ -47,34 +56,60 @@ export class SkipController {
   setSegmentIgnored(segmentId: string, ignored: boolean): void {
     if (ignored) {
       this.ignoredIds.add(segmentId);
+      this.lastSkipAt.delete(segmentId);
     } else {
       this.ignoredIds.delete(segmentId);
-      this.skippedIds.delete(segmentId);
+      this.lastSkipAt.delete(segmentId);
     }
     this.segments = this.segments.map((s) =>
       s.id === segmentId ? { ...s, ignored } : s,
     );
   }
 
-  evaluate(currentTime: number, autoSkip: boolean): SkipDecision {
+  evaluate(
+    currentTime: number,
+    autoSkip: boolean,
+    options?: EvaluateOptions,
+  ): SkipDecision {
     if (!autoSkip || this.segments.length === 0) {
       return { shouldSkip: false };
     }
 
+    const now = options?.now ?? Date.now();
+    const duration = options?.duration;
+
     for (const seg of this.segments) {
-      if (this.ignoredIds.has(seg.id) || this.skippedIds.has(seg.id)) {
+      if (seg.action === 'mark' || this.ignoredIds.has(seg.id)) {
         continue;
       }
-      // Trigger when playback enters [start, end - 1.2s]
-      if (currentTime >= seg.start && currentTime < seg.end - 1.2) {
-        this.skippedIds.add(seg.id);
-        this.lastSkip = { segment: seg, fromTime: Math.max(seg.start, currentTime) };
-        return {
-          shouldSkip: true,
-          segment: seg,
-          targetTime: seg.end,
-        };
+
+      const effectiveEnd =
+        typeof duration === 'number' && Number.isFinite(duration) && duration > 0
+          ? Math.min(duration, seg.end)
+          : seg.end;
+      const triggerEnd = effectiveEnd - SEGMENT_END_MARGIN_SEC;
+      const inTriggerZone = currentTime >= seg.start && currentTime < triggerEnd;
+
+      if (!inTriggerZone) {
+        // Playback is outside this segment (e.g. seek completed or replayed from start):
+        // clear cooldown immediately so re-entering will always skip.
+        this.lastSkipAt.delete(seg.id);
+        continue;
       }
+
+      const lastAt = this.lastSkipAt.get(seg.id);
+      if (lastAt !== undefined && now - lastAt < SKIP_COOLDOWN_MS) {
+        // Brief cooldown absorbs stale timeupdate events while an async seek is still settling.
+        continue;
+      }
+
+      this.lastSkipAt.set(seg.id, now);
+      this.lastSkip = { segment: seg, fromTime: Math.max(seg.start, currentTime) };
+      return {
+        shouldSkip: true,
+        segment: seg,
+        targetTime: effectiveEnd,
+      };
     }
 
     return { shouldSkip: false };
@@ -84,6 +119,7 @@ export class SkipController {
     if (!this.lastSkip) return null;
     const { segment, fromTime } = this.lastSkip;
     this.ignoredIds.add(segment.id);
+    this.lastSkipAt.delete(segment.id);
     this.segments = this.segments.map((s) =>
       s.id === segment.id ? { ...s, ignored: true } : s,
     );

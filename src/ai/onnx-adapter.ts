@@ -1,5 +1,5 @@
 import * as ort from 'onnxruntime-web/wasm';
-import type { AdSegment, DanmakuItem, SubtitleCue } from '../types/index.ts';
+import type { AdSegment, DanmakuItem, OnnxBackend, SubtitleCue } from '../types/index.ts';
 import { extractCueFeatures, FEATURE_DIM } from './features.ts';
 import { enrichCuesWithDanmaku } from './multimodal.ts';
 import {
@@ -34,23 +34,93 @@ export interface OnnxModelManifest {
 
 export interface OnnxModelStatus {
   available: boolean;
-  backend: 'wasm' | 'none';
+  backend: OnnxBackend;
   modelName: string | null;
   architecture: OnnxArchitecture | null;
   error?: string;
 }
 
+export class AnalysisCancelledError extends Error {
+  constructor() {
+    super('Analysis cancelled');
+    this.name = 'AnalysisCancelledError';
+  }
+}
+
+export interface OnnxRunOptions {
+  shouldCancel?: () => boolean;
+  /** Optional inter-chunk pause (ms) to smooth CPU spikes and let cancel messages arrive */
+  yieldMs?: number;
+}
+
+export interface OrtTensorLike {
+  data: unknown;
+}
+
+export interface OrtSessionLike {
+  inputNames: readonly string[];
+  outputNames: readonly string[];
+  run(feeds: Record<string, OrtTensorLike>): Promise<Record<string, OrtTensorLike>>;
+}
+
+export interface OrtRuntimeLike {
+  InferenceSession: {
+    create(
+      source: string | Uint8Array,
+      options?: Record<string, unknown>,
+    ): Promise<OrtSessionLike>;
+  };
+  Tensor: new (
+    type: 'float32' | 'int64',
+    data: Float32Array | BigInt64Array,
+    dims: readonly number[],
+  ) => OrtTensorLike;
+}
+
+export interface LocalOnnxAdapterOptions {
+  loadWebGpuRuntime?: (
+    resolveAssetUrl: (path: string) => string | null,
+  ) => Promise<OrtRuntimeLike | null>;
+  resolveAssetUrl?: (path: string) => string | null;
+  wasmRuntime?: OrtRuntimeLike;
+}
+
 export interface LocalOnnxEngine {
   getStatus(): OnnxModelStatus;
+  getLastCueProbs?(): Float32Array | null;
   init(): Promise<boolean>;
   initFromBuffers(params: {
     manifest: OnnxModelManifest;
-    modelBytes: Uint8Array;
+    modelBytes?: Uint8Array;
+    modelPath?: string;
     vocabText?: string;
     tokenizerJsonText?: string;
+    ortRuntime?: OrtRuntimeLike;
+    sessionOptions?: Record<string, unknown>;
+    backend?: Exclude<OnnxBackend, 'none'>;
   }): Promise<boolean>;
-  scoreCues(cues: SubtitleCue[], duration: number, danmaku?: DanmakuItem[]): Promise<Float32Array>;
-  detect(cues: SubtitleCue[], duration: number, danmaku?: DanmakuItem[]): Promise<AdSegment[]>;
+  scoreCues(
+    cues: SubtitleCue[],
+    duration: number,
+    danmaku?: DanmakuItem[],
+    options?: OnnxRunOptions,
+  ): Promise<Float32Array>;
+  detect(
+    cues: SubtitleCue[],
+    duration: number,
+    danmaku?: DanmakuItem[],
+    options?: OnnxRunOptions,
+  ): Promise<AdSegment[]>;
+}
+
+function yieldToEventLoop(ms = 0): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+}
+
+function throwIfCancelled(options?: OnnxRunOptions): void {
+  if (options?.shouldCancel?.()) {
+    throw new AnalysisCancelledError();
+  }
 }
 
 /**
@@ -247,11 +317,16 @@ function configureOrtEnv(): void {
   }
 }
 
-export function createLocalOnnxAdapter(): LocalOnnxEngine {
-  let session: ort.InferenceSession | null = null;
+export function createLocalOnnxAdapter(adapterOptions?: LocalOnnxAdapterOptions): LocalOnnxEngine {
+  const resolveAsset = adapterOptions?.resolveAssetUrl ?? resolveExtensionUrl;
+  const defaultWasmOrt = adapterOptions?.wasmRuntime ?? (ort as unknown as OrtRuntimeLike);
+  let activeOrt: OrtRuntimeLike = defaultWasmOrt;
+  let session: OrtSessionLike | null = null;
   let manifest: OnnxModelManifest | null = null;
   let tokenizer: BrowserTokenizer | null = null;
   let initPromise: Promise<boolean> | null = null;
+  let lastCueProbs: Float32Array | null = null;
+  let webgpuDisabled = false;
 
   let status: OnnxModelStatus = {
     available: false,
@@ -262,15 +337,40 @@ export function createLocalOnnxAdapter(): LocalOnnxEngine {
 
   async function loadSession(
     m: OnnxModelManifest,
-    modelBytes: Uint8Array,
+    modelSource: string | Uint8Array,
     vocabText?: string,
     tokenizerJsonText?: string,
+    runtimeOverride?: {
+      ortRuntime?: OrtRuntimeLike;
+      sessionOptions?: Record<string, unknown>;
+      backend?: Exclude<OnnxBackend, 'none'>;
+    },
   ): Promise<boolean> {
-    configureOrtEnv();
-    session = await ort.InferenceSession.create(modelBytes, {
-      executionProviders: ['wasm'],
-      graphOptimizationLevel: 'all',
-    });
+    const backend = runtimeOverride?.backend ?? 'wasm';
+    activeOrt = runtimeOverride?.ortRuntime ?? defaultWasmOrt;
+    if (backend === 'wasm' && !runtimeOverride?.ortRuntime && !adapterOptions?.wasmRuntime) {
+      configureOrtEnv();
+    }
+    const sessionOptions =
+      runtimeOverride?.sessionOptions ??
+      (backend === 'native'
+        ? {
+            executionProviders: ['cpu'],
+            graphOptimizationLevel: 'all',
+            intraOpNumThreads: 1,
+            interOpNumThreads: 1,
+            executionMode: 'sequential',
+          }
+        : backend === 'webgpu'
+          ? {
+              executionProviders: ['webgpu'],
+              graphOptimizationLevel: 'all',
+            }
+          : {
+              executionProviders: ['wasm'],
+              graphOptimizationLevel: 'all',
+            });
+    session = await activeOrt.InferenceSession.create(modelSource, sessionOptions);
     manifest = m;
 
     if (tokenizerJsonText) {
@@ -281,7 +381,7 @@ export function createLocalOnnxAdapter(): LocalOnnxEngine {
 
     status = {
       available: true,
-      backend: 'wasm',
+      backend,
       modelName: m.name,
       architecture: m.architecture,
     };
@@ -292,7 +392,7 @@ export function createLocalOnnxAdapter(): LocalOnnxEngine {
     if (!session) return new Float32Array(cues.length);
     const feats = extractCueFeatures(cues, duration);
     const inputName = session.inputNames[0] ?? 'features';
-    const inputTensor = new ort.Tensor('float32', feats, [cues.length, FEATURE_DIM]);
+    const inputTensor = new activeOrt.Tensor('float32', feats, [cues.length, FEATURE_DIM]);
     const outputs = await session.run({ [inputName]: inputTensor });
     const outputName = session.outputNames[0];
     const outData = outputs[outputName].data as Float32Array;
@@ -304,6 +404,7 @@ export function createLocalOnnxAdapter(): LocalOnnxEngine {
     indices: number[],
     maxLen: number,
     radius: number,
+    runOptions?: OnnxRunOptions,
   ): Promise<Float32Array> {
     if (!session || !tokenizer || indices.length === 0) return new Float32Array(indices.length);
 
@@ -322,17 +423,22 @@ export function createLocalOnnxAdapter(): LocalOnnxEngine {
     const outProbs = new Float32Array(indices.length);
     const BATCH = 32;
     for (let offset = 0; offset < texts.length; offset += BATCH) {
+      if (offset > 0 && runOptions) {
+        await yieldToEventLoop(runOptions.yieldMs ?? 0);
+      }
+      throwIfCancelled(runOptions);
       const slice = texts.slice(offset, offset + BATCH);
       const encoded = tokenizer.encodeBatch(slice, maxLen, true);
       const seqLen = encoded.seqLen;
-      const feeds: Record<string, ort.Tensor> = {
-        input_ids: new ort.Tensor('int64', encoded.inputIds, [slice.length, seqLen]),
-        attention_mask: new ort.Tensor('int64', encoded.attentionMask, [slice.length, seqLen]),
+      const feeds: Record<string, OrtTensorLike> = {
+        input_ids: new activeOrt.Tensor('int64', encoded.inputIds, [slice.length, seqLen]),
+        attention_mask: new activeOrt.Tensor('int64', encoded.attentionMask, [slice.length, seqLen]),
       };
       if (session.inputNames.includes('token_type_ids')) {
-        feeds.token_type_ids = new ort.Tensor('int64', encoded.tokenTypeIds, [slice.length, seqLen]);
+        feeds.token_type_ids = new activeOrt.Tensor('int64', encoded.tokenTypeIds, [slice.length, seqLen]);
       }
       const outputs = await session.run(feeds);
+      throwIfCancelled(runOptions);
       const logits = outputs[session.outputNames[0]].data as Float32Array;
       for (let i = 0; i < slice.length; i++) {
         const l0 = logits[i * 2];
@@ -352,7 +458,10 @@ export function createLocalOnnxAdapter(): LocalOnnxEngine {
    *  - Stage 2 (Fine): refines exact cue-by-cue boundaries ONLY around candidate hits (prob >= 0.28)
    * Cuts pure-WASM browser latency by ~3.5x while preserving exact boundary IoU!
    */
-  async function scoreBertSequence(cues: SubtitleCue[]): Promise<Float32Array> {
+  async function scoreBertSequence(
+    cues: SubtitleCue[],
+    runOptions?: OnnxRunOptions,
+  ): Promise<Float32Array> {
     if (!session || !tokenizer || !manifest) return new Float32Array(cues.length);
     const maxLen = manifest.maxLength ?? 128;
     const radius = manifest.windowRadius ?? 4;
@@ -362,7 +471,7 @@ export function createLocalOnnxAdapter(): LocalOnnxEngine {
     // Small videos (<= 80 cues): score every cue directly in one pass.
     if (n <= 80 || manifest.cueStride === 1) {
       const allIdx = Array.from({ length: n }, (_, i) => i);
-      return runBertIndices(cues, allIdx, maxLen, radius);
+      return runBertIndices(cues, allIdx, maxLen, radius, runOptions);
     }
 
     // Stage 1: Coarse scan (~1 sample every 5.5 seconds)
@@ -378,7 +487,7 @@ export function createLocalOnnxAdapter(): LocalOnnxEngine {
       coarseIndices.push(n - 1);
     }
 
-    const coarseProbs = await runBertIndices(cues, coarseIndices, maxLen, radius);
+    const coarseProbs = await runBertIndices(cues, coarseIndices, maxLen, radius, runOptions);
     const scored = new Uint8Array(n);
     for (let k = 0; k < coarseIndices.length; k++) {
       const idx = coarseIndices[k];
@@ -401,7 +510,7 @@ export function createLocalOnnxAdapter(): LocalOnnxEngine {
 
     if (fineSet.size > 0) {
       const fineIndices = Array.from(fineSet).sort((a, b) => a - b);
-      const fineProbs = await runBertIndices(cues, fineIndices, maxLen, radius);
+      const fineProbs = await runBertIndices(cues, fineIndices, maxLen, radius, runOptions);
       for (let k = 0; k < fineIndices.length; k++) {
         probs[fineIndices[k]] = fineProbs[k];
         scored[fineIndices[k]] = 1;
@@ -433,26 +542,36 @@ export function createLocalOnnxAdapter(): LocalOnnxEngine {
    * chunking and adaptive boundary re-centering so ads straddling a chunk edge are always
    * re-scored inside one unbroken self-attention window.
    */
-  async function scoreLongContextTokens(cues: SubtitleCue[]): Promise<Float32Array> {
+  async function scoreLongContextTokens(
+    cues: SubtitleCue[],
+    runOptions?: OnnxRunOptions,
+  ): Promise<Float32Array> {
     if (!session || !tokenizer || !manifest) return new Float32Array(cues.length);
     const maxLen = manifest.maxLength ?? 1024;
     const sumProbs = new Float32Array(cues.length);
     const hitCounts = new Uint16Array(cues.length);
     const chunkBoundaries: number[] = [];
+    let chunksExecuted = 0;
 
     const runChunk = async (
       startCue: number,
     ): Promise<{ consumed: number; chunkProbs: Float32Array }> => {
+      if (chunksExecuted > 0 && runOptions) {
+        await yieldToEventLoop(runOptions.yieldMs ?? 0);
+      }
+      throwIfCancelled(runOptions);
       const slice = cues.slice(startCue);
       const encoded = tokenizer!.encodeLongVideoCues(slice, maxLen);
       if (encoded.cueSpans.length === 0) {
         return { consumed: 0, chunkProbs: new Float32Array(0) };
       }
-      const feeds: Record<string, ort.Tensor> = {
-        input_ids: new ort.Tensor('int64', encoded.inputIds, [1, encoded.seqLen]),
-        attention_mask: new ort.Tensor('int64', encoded.attentionMask, [1, encoded.seqLen]),
+      const feeds: Record<string, OrtTensorLike> = {
+        input_ids: new activeOrt.Tensor('int64', encoded.inputIds, [1, encoded.seqLen]),
+        attention_mask: new activeOrt.Tensor('int64', encoded.attentionMask, [1, encoded.seqLen]),
       };
+      chunksExecuted++;
       const outputs = await session!.run(feeds);
+      throwIfCancelled(runOptions);
       const logits = outputs[session!.outputNames[0]].data as Float32Array;
       const chunkProbs = poolTokenLogitsToCueProbs(logits, encoded.cueSpans, slice.length);
       const consumed = encoded.cueSpans[encoded.cueSpans.length - 1].cueIndex + 1;
@@ -533,13 +652,17 @@ export function createLocalOnnxAdapter(): LocalOnnxEngine {
       return { ...status };
     },
 
+    getLastCueProbs(): Float32Array | null {
+      return lastCueProbs;
+    },
+
     async init(): Promise<boolean> {
       if (status.available && session) return true;
       if (initPromise) return initPromise;
 
       initPromise = (async () => {
         try {
-          const manifestUrl = resolveExtensionUrl('models/model-manifest.json');
+          const manifestUrl = resolveAsset('models/model-manifest.json');
           if (!manifestUrl) {
             status = {
               available: false,
@@ -560,7 +683,7 @@ export function createLocalOnnxAdapter(): LocalOnnxEngine {
             throw new Error('manifest 缺少 onnxFile');
           }
 
-          const modelUrl = resolveExtensionUrl(`models/${m.onnxFile}`);
+          const modelUrl = resolveAsset(`models/${m.onnxFile}`);
           if (!modelUrl) throw new Error('无法解析模型 URL');
           const modelRes = await fetch(modelUrl);
           if (!modelRes.ok) {
@@ -571,17 +694,37 @@ export function createLocalOnnxAdapter(): LocalOnnxEngine {
           let vocabText: string | undefined;
           let tokenizerJsonText: string | undefined;
           if (m.tokenizerFile) {
-            const tokUrl = resolveExtensionUrl(`models/${m.tokenizerFile}`);
+            const tokUrl = resolveAsset(`models/${m.tokenizerFile}`);
             if (tokUrl) {
               const tRes = await fetch(tokUrl);
               if (tRes.ok) tokenizerJsonText = await tRes.text();
             }
           }
           if (!tokenizerJsonText && m.vocabFile) {
-            const vocUrl = resolveExtensionUrl(`models/${m.vocabFile}`);
+            const vocUrl = resolveAsset(`models/${m.vocabFile}`);
             if (vocUrl) {
               const vRes = await fetch(vocUrl);
               if (vRes.ok) vocabText = await vRes.text();
+            }
+          }
+
+          if (adapterOptions?.loadWebGpuRuntime && !webgpuDisabled) {
+            try {
+              const webgpuOrt = await adapterOptions.loadWebGpuRuntime(resolveAsset);
+              if (webgpuOrt) {
+                const ok = await loadSession(m, modelBytes, vocabText, tokenizerJsonText, {
+                  ortRuntime: webgpuOrt,
+                  backend: 'webgpu',
+                  sessionOptions: {
+                    executionProviders: ['webgpu'],
+                    graphOptimizationLevel: 'all',
+                  },
+                });
+                if (ok) return true;
+              }
+            } catch (gpuErr) {
+              webgpuDisabled = true;
+              console.warn('[BiliSkip] WebGPU ONNX 初始化失败，自动回退 WASM:', gpuErr);
             }
           }
 
@@ -606,15 +749,28 @@ export function createLocalOnnxAdapter(): LocalOnnxEngine {
 
     async initFromBuffers(params: {
       manifest: OnnxModelManifest;
-      modelBytes: Uint8Array;
+      modelBytes?: Uint8Array;
+      modelPath?: string;
       vocabText?: string;
       tokenizerJsonText?: string;
+      ortRuntime?: OrtRuntimeLike;
+      sessionOptions?: Record<string, unknown>;
+      backend?: Exclude<OnnxBackend, 'none'>;
     }): Promise<boolean> {
+      const source = params.modelPath ?? params.modelBytes;
+      if (!source) {
+        throw new Error('initFromBuffers requires modelPath or modelBytes');
+      }
       return loadSession(
         params.manifest,
-        params.modelBytes,
+        source,
         params.vocabText,
         params.tokenizerJsonText,
+        {
+          ortRuntime: params.ortRuntime,
+          sessionOptions: params.sessionOptions,
+          backend: params.backend,
+        },
       );
     },
 
@@ -622,28 +778,53 @@ export function createLocalOnnxAdapter(): LocalOnnxEngine {
       cues: SubtitleCue[],
       duration: number,
       danmaku?: DanmakuItem[],
+      runOptions?: OnnxRunOptions,
     ): Promise<Float32Array> {
-      if (!session || !manifest || cues.length === 0) return new Float32Array(cues.length);
-      if (manifest.architecture === 'long-context-token-v1') {
-        const inputCues =
-          manifest.multimodalDanmaku && danmaku && danmaku.length > 0
-            ? enrichCuesWithDanmaku(cues, danmaku, duration)
-            : cues;
-        return scoreLongContextTokens(inputCues);
+      if (!session || !manifest || cues.length === 0) {
+        lastCueProbs = new Float32Array(cues.length);
+        return lastCueProbs;
       }
-      if (manifest.architecture === 'bert-sequence-v1') {
-        return scoreBertSequence(cues);
+      throwIfCancelled(runOptions);
+      try {
+        let probs: Float32Array;
+        if (manifest.architecture === 'long-context-token-v1') {
+          const inputCues =
+            manifest.multimodalDanmaku && danmaku && danmaku.length > 0
+              ? enrichCuesWithDanmaku(cues, danmaku, duration)
+              : cues;
+          probs = await scoreLongContextTokens(inputCues, runOptions);
+        } else if (manifest.architecture === 'bert-sequence-v1') {
+          probs = await scoreBertSequence(cues, runOptions);
+        } else {
+          probs = await scoreHashedMlp(cues, duration);
+        }
+        lastCueProbs = probs;
+        return probs;
+      } catch (err) {
+        if (!(err instanceof AnalysisCancelledError) && status.backend === 'webgpu') {
+          // Disable WebGPU after a runtime GPU failure (e.g. device lost) so next video falls back to WASM.
+          webgpuDisabled = true;
+          session = null;
+          status = {
+            available: false,
+            backend: 'none',
+            modelName: null,
+            architecture: null,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+        throw err;
       }
-      return scoreHashedMlp(cues, duration);
     },
 
     async detect(
       cues: SubtitleCue[],
       duration: number,
       danmaku?: DanmakuItem[],
+      runOptions?: OnnxRunOptions,
     ): Promise<AdSegment[]> {
       if (!status.available || !session || !manifest || cues.length < 2) return [];
-      const probs = await this.scoreCues(cues, duration, danmaku);
+      const probs = await this.scoreCues(cues, duration, danmaku, runOptions);
       return decodeNeuralProbabilities(cues, probs, duration, {
         enterThreshold: manifest.enterThreshold,
         stayThreshold: manifest.stayThreshold,

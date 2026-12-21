@@ -255,6 +255,12 @@ def main() -> None:
     parser.add_argument("--multimodal", action="store_true", help="Fuse bursty viewer danmaku inline with subtitles (with 30% modality dropout)")
     parser.add_argument("--sharp-boundaries", action="store_true", help="Enable Boundary-Aware Loss (2.5x penalty within +-15s of ad edges) + Short-Crop augmentation")
     parser.add_argument("--val-ids", default="", help="Optional JSON file of locked validation video IDs for apples-to-apples benchmarking")
+    parser.add_argument(
+        "--quant",
+        choices=["auto", "q4", "int8"],
+        default="auto",
+        help="Quantization format: q4 (WebGPU-ready 4-bit MatMulNBits block_size=32) or int8 (dynamic QUInt8). Default auto uses q4 for mmbert-small and int8 otherwise.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -758,10 +764,16 @@ def main() -> None:
     val_ids_path = ROOT_DIR / "training" / "data" / "val_video_ids.json"
     val_ids_path.write_text(json.dumps([v["id"] for v in val_vids], indent=2), encoding="utf-8")
 
-    # Export to ONNX + INT8 Dynamic Quantization
+    # Export to ONNX + Quantization (Q4 MatMulNBits for WebGPU/native/WASM, or INT8 dynamic)
+    quant_mode = ("q4" if args.preset == "mmbert-small" else "int8") if args.quant == "auto" else args.quant
+    onnx_file = (
+        preset["onnx_file"].replace("-int8.onnx", "-q4.onnx")
+        if quant_mode == "q4"
+        else preset["onnx_file"]
+    )
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     fp32_path = MODELS_DIR / f"{args.preset}-fp32.onnx"
-    int8_path = MODELS_DIR / preset["onnx_file"]
+    out_path = MODELS_DIR / onnx_file
 
     model.eval().cpu()
     if arch == "long-context-token-v1":
@@ -828,24 +840,51 @@ def main() -> None:
             **export_extra,
         )
 
-    quantize_dynamic(
-        str(fp32_path),
-        str(int8_path),
-        weight_type=QuantType.QUInt8,
-        per_channel=True,
-        nodes_to_exclude=["/classifier/MatMul", "/classifier/Gemm"],
-    )
+    if quant_mode == "q4":
+        from onnxruntime.quantization.matmul_nbits_quantizer import MatMulNBitsQuantizer
+
+        quantizer = MatMulNBitsQuantizer(
+            model=str(fp32_path),
+            block_size=32,
+            is_symmetric=False,
+            accuracy_level=4,
+            nodes_to_exclude=["/classifier/MatMul", "/classifier/Gemm"],
+            bits=4,
+            op_types_to_quantize=("MatMul", "Gather"),
+        )
+        quantizer.process()
+        quantizer.model.save_model_to_file(str(out_path), use_external_data_format=False)
+    else:
+        quantize_dynamic(
+            str(fp32_path),
+            str(out_path),
+            weight_type=QuantType.QUInt8,
+            per_channel=True,
+            nodes_to_exclude=["/classifier/MatMul", "/classifier/Gemm"],
+        )
     fp32_path.unlink(missing_ok=True)
 
+    quant_tag = "Q4" if quant_mode == "q4" else "INT8"
+    base_display = preset["display_name"].replace("-INT8", f"-{quant_tag}")
+    if arch == "long-context-token-v1":
+        if args.multimodal:
+            model_name = f"mmBERT-Sponsor-Multimodal-{quant_tag}"
+        elif args.sharp_boundaries:
+            model_name = f"mmBERT-Sponsor-Sharp-{quant_tag}"
+        else:
+            model_name = base_display
+    else:
+        model_name = base_display
+
     manifest: dict[str, Any] = {
-        "name": "mmBERT-Sponsor-Multimodal-INT8" if (arch == "long-context-token-v1" and args.multimodal) else preset["display_name"],
-        "version": "2.1.0" if args.multimodal else "2.0.0",
+        "name": model_name,
+        "version": "2.4.0" if quant_mode == "q4" else ("2.1.0" if args.multimodal else "2.0.0"),
         "architecture": arch,
-        "onnxFile": preset["onnx_file"],
+        "onnxFile": onnx_file,
         "maxLength": max_len,
         "windowRadius": radius,
         "enterThreshold": 0.70 if arch == "long-context-token-v1" else 0.65,
-        "stayThreshold": 0.58 if arch == "long-context-token-v1" else 0.45,
+        "stayThreshold": (0.68 if quant_mode == "q4" else 0.58) if arch == "long-context-token-v1" else 0.45,
         "multimodalDanmaku": bool(args.multimodal and arch == "long-context-token-v1"),
     }
 
@@ -868,8 +907,8 @@ def main() -> None:
 
     manifest_path = MODELS_DIR / "model-manifest.json"
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    size_mb = int8_path.stat().st_size / (1024 * 1024)
-    print(f"\n[Ready!] 导出完成: {int8_path} ({size_mb:.1f} MB)")
+    size_mb = out_path.stat().st_size / (1024 * 1024)
+    print(f"\n[Ready!] 导出完成: {out_path} ({size_mb:.1f} MB)")
     print("现在运行 `npm run build` 并在 chrome://extensions/ 刷新插件，即可启用最新端侧模型！")
 
 

@@ -46,11 +46,16 @@ function copyStaticAssets() {
     cpSync(modelsDir, resolve(distDir, 'models'), { recursive: true });
   }
 
-  // Bundle onnxruntime-web WASM runtime files locally so inference is 100% offline.
+  // Bundle onnxruntime-web WebGPU (Asyncify) + WASM fallback runtime files locally so inference is 100% offline.
   const ortSrcDir = resolve(rootDir, 'node_modules/onnxruntime-web/dist');
   const ortDstDir = resolve(distDir, 'ort');
   mkdirSync(ortDstDir, { recursive: true });
-  for (const file of ['ort-wasm-simd-threaded.wasm', 'ort-wasm-simd-threaded.mjs']) {
+  for (const file of [
+    'ort-wasm-simd-threaded.wasm',
+    'ort-wasm-simd-threaded.mjs',
+    'ort-wasm-simd-threaded.asyncify.wasm',
+    'ort-wasm-simd-threaded.asyncify.mjs',
+  ]) {
     const srcPath = resolve(ortSrcDir, file);
     if (existsSync(srcPath)) {
       cpSync(srcPath, resolve(ortDstDir, file));

@@ -1,4 +1,11 @@
 import {
+  AnalysisResultCache,
+  buildAnalysisCacheKey,
+  isCacheableResult,
+  type SerializedCacheEntry,
+} from '../shared/cache.ts';
+import { applyUsageEvent, partitionSegments } from '../shared/meta.ts';
+import {
   DEFAULT_CONFIG,
   DEFAULT_USAGE_STATS,
   type DetectionResult,
@@ -12,6 +19,45 @@ import {
 const OFFSCREEN_URL = 'offscreen.html';
 const tabStates = new Map<number, TabVideoState>();
 let creatingOffscreen: Promise<void> | null = null;
+const analysisCache = new AnalysisResultCache();
+let cacheInitPromise: Promise<void> | null = null;
+const inFlightAnalyses = new Map<
+  string,
+  Promise<{ ok: boolean; result?: DetectionResult; cancelled?: boolean; error?: string }>
+>();
+
+async function ensureAnalysisCacheLoaded(): Promise<void> {
+  if (!cacheInitPromise) {
+    cacheInitPromise = chrome.storage.local
+      .get('analysisCache')
+      .then((stored) => {
+        analysisCache.load(stored.analysisCache as SerializedCacheEntry[] | undefined);
+      })
+      .catch(() => {
+        // Ignore storage read errors
+      });
+  }
+  await cacheInitPromise;
+}
+
+async function persistAnalysisCache(): Promise<void> {
+  try {
+    await chrome.storage.local.set({ analysisCache: analysisCache.serialize() });
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+function cancelOffscreenOwner(ownerKey: string): void {
+  chrome.runtime
+    .sendMessage({
+      type: 'OFFSCREEN_CANCEL',
+      ownerKey,
+    } satisfies RuntimeMessage)
+    .catch(() => {
+      // Offscreen document may not be running
+    });
+}
 
 function tabStateStorageKey(tabId: number): string {
   return `tabState:${tabId}`;
@@ -122,18 +168,8 @@ function recordUsageEvent(event: UsageEvent): Promise<UsageStats> {
   let latest: UsageStats = { ...DEFAULT_USAGE_STATS };
   statsWriteChain = statsWriteChain
     .then(async () => {
-      const cur = await getUsageStats();
-      if (event.kind === 'video_scanned') {
-        cur.videosScanned += 1;
-        if (event.hasAd) cur.videosWithAds += 1;
-      } else if (event.kind === 'segment_skipped') {
-        cur.segmentsSkipped += 1;
-        cur.secondsSaved += Math.max(0, Math.round(event.seconds));
-      } else if (event.kind === 'skip_undone') {
-        cur.skipsUndone += 1;
-      }
-      latest = cur;
-      await chrome.storage.local.set({ usageStats: cur });
+      latest = applyUsageEvent(await getUsageStats(), event);
+      await chrome.storage.local.set({ usageStats: latest });
     })
     .catch(() => {
       // Ignore transient storage errors
@@ -149,10 +185,15 @@ async function resetUsageStats(): Promise<UsageStats> {
 
 function updateBadge(tabId: number, state: TabVideoState): void {
   if (state.status === 'ready' && state.result) {
-    const activeCount = state.result.segments.filter((s) => !s.ignored).length;
-    if (activeCount > 0) {
-      void chrome.action.setBadgeText({ tabId, text: String(activeCount) });
+    const { skipSegments, markSegments } = partitionSegments(state.result.segments);
+    if (skipSegments.length > 0) {
+      void chrome.action.setBadgeText({ tabId, text: String(skipSegments.length) });
       void chrome.action.setBadgeBackgroundColor({ tabId, color: '#f59e0b' });
+      return;
+    }
+    if (markSegments.length > 0) {
+      void chrome.action.setBadgeText({ tabId, text: String(markSegments.length) });
+      void chrome.action.setBadgeBackgroundColor({ tabId, color: '#94a3b8' });
       return;
     }
   }
@@ -166,6 +207,7 @@ function updateBadge(tabId: number, state: TabVideoState): void {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   void clearPersistedTabState(tabId);
+  cancelOffscreenOwner(`tab:${tabId}`);
 });
 
 chrome.runtime.onMessage.addListener((msg: RuntimeMessage, sender, sendResponse) => {
@@ -228,39 +270,85 @@ chrome.runtime.onMessage.addListener((msg: RuntimeMessage, sender, sendResponse)
     return true;
   }
 
+  if (msg.type === 'CANCEL_ANALYSIS') {
+    const tabId = sender.tab?.id;
+    if (tabId !== undefined) {
+      cancelOffscreenOwner(`tab:${tabId}`);
+    }
+    sendResponse({ ok: true });
+    return true;
+  }
+
   if (msg.type === 'ANALYZE_VIDEO') {
     (async () => {
+      await ensureAnalysisCacheLoaded();
+      const tabId = sender.tab?.id;
+      const ownerKey = tabId !== undefined ? `tab:${tabId}` : 'tab:unknown';
+      const cacheKey = buildAnalysisCacheKey(msg.payload);
+      const flightKey = `${ownerKey}:${cacheKey}`;
+
+      if (!msg.force) {
+        const cached = analysisCache.get(cacheKey);
+        if (cached) {
+          cancelOffscreenOwner(ownerKey);
+          sendResponse({ ok: true, result: cached });
+          return;
+        }
+        const existing = inFlightAnalyses.get(flightKey);
+        if (existing) {
+          sendResponse(await existing);
+          return;
+        }
+      }
+
       // Keep the MV3 Service Worker alive during long-video (>30s) WASM inference.
       const keepAlive = setInterval(() => {
         chrome.runtime.getPlatformInfo(() => {
           // No-op heartbeat resets Chrome's 30s SW idle timer.
         });
       }, 15000);
-      try {
-        await ensureOffscreenDocument();
-        let response: { ok: boolean; result?: DetectionResult; error?: string };
+      const job = (async () => {
         try {
-          response = (await chrome.runtime.sendMessage({
+          await ensureOffscreenDocument();
+          let response: {
+            ok: boolean;
+            result?: DetectionResult;
+            cancelled?: boolean;
+            error?: string;
+          };
+          const analyzeMsg = {
             type: 'OFFSCREEN_ANALYZE',
             payload: msg.payload,
-          } satisfies RuntimeMessage)) as { ok: boolean; result?: DetectionResult; error?: string };
-        } catch {
-          // Offscreen ES module listener may still be hydrating right after creation; retry once.
-          await new Promise((r) => setTimeout(r, 180));
-          response = (await chrome.runtime.sendMessage({
-            type: 'OFFSCREEN_ANALYZE',
-            payload: msg.payload,
-          } satisfies RuntimeMessage)) as { ok: boolean; result?: DetectionResult; error?: string };
+            ownerKey,
+          } satisfies RuntimeMessage;
+          try {
+            response = (await chrome.runtime.sendMessage(analyzeMsg)) as typeof response;
+          } catch {
+            // Offscreen ES module listener may still be hydrating right after creation; retry once.
+            await new Promise((r) => setTimeout(r, 180));
+            response = (await chrome.runtime.sendMessage(analyzeMsg)) as typeof response;
+          }
+          if (response?.ok && response.result && isCacheableResult(msg.payload, response.result)) {
+            analysisCache.set(cacheKey, response.result);
+            void persistAnalysisCache();
+          }
+          return response;
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        } finally {
+          clearInterval(keepAlive);
         }
-        sendResponse(response);
-      } catch (err) {
-        sendResponse({
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      } finally {
-        clearInterval(keepAlive);
-      }
+      })().finally(() => {
+        if (inFlightAnalyses.get(flightKey) === job) {
+          inFlightAnalyses.delete(flightKey);
+        }
+      });
+
+      inFlightAnalyses.set(flightKey, job);
+      sendResponse(await job);
     })();
     return true;
   }

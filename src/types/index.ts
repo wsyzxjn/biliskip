@@ -15,11 +15,18 @@ export interface CommentItem {
   like: number;
 }
 
+export interface VideoTag {
+  name: string;
+  type?: string;
+}
+
 export interface VideoContext {
   bvid: string;
   aid: number;
   cid: number;
   title: string;
+  desc?: string;
+  tags?: VideoTag[];
   duration: number;
   page: number;
 }
@@ -29,7 +36,10 @@ export type DetectionSource =
   | 'chrome-ai'
   | 'onnx-local'
   | 'comment-airdrop'
-  | 'danmaku-spike';
+  | 'danmaku-spike'
+  | 'tag-island';
+
+export type OnnxBackend = 'native' | 'webgpu' | 'wasm' | 'none';
 
 export interface AdSegment {
   id: string;
@@ -39,6 +49,8 @@ export interface AdSegment {
   source: DetectionSource;
   reason: string;
   category: 'sponsor' | 'selfpromo' | 'interaction';
+  /** 'skip' (default) auto-skips when enabled; 'mark' highlights softly on timeline without auto-skipping */
+  action?: 'skip' | 'mark';
   /** If true, user clicked Undo or disabled skipping for this segment */
   ignored?: boolean;
 }
@@ -51,6 +63,7 @@ export interface DetectorConfig {
   enableOnnxModel: boolean;
   enableDanmakuFusion: boolean;
   enableCommentAirdrop: boolean;
+  enableTagIsland: boolean;
   showProgressMarkers: boolean;
   showSkipToast: boolean;
 }
@@ -63,6 +76,7 @@ export const DEFAULT_CONFIG: DetectorConfig = {
   enableOnnxModel: true,
   enableDanmakuFusion: true,
   enableCommentAirdrop: true,
+  enableTagIsland: true,
   showProgressMarkers: true,
   showSkipToast: true,
 };
@@ -75,6 +89,7 @@ export interface DetectionStats {
   elapsedMs: number;
   chromeAiAvailable: boolean;
   onnxModelLoaded: boolean;
+  onnxBackend?: OnnxBackend;
   onnxModelName?: string;
   onnxElapsedMs?: number;
   onnxError?: string;
@@ -125,8 +140,10 @@ export type UsageEvent =
   | { kind: 'skip_undone' };
 
 export type RuntimeMessage =
-  | { type: 'ANALYZE_VIDEO'; payload: AnalyzePayload }
-  | { type: 'OFFSCREEN_ANALYZE'; payload: AnalyzePayload }
+  | { type: 'ANALYZE_VIDEO'; payload: AnalyzePayload; force?: boolean }
+  | { type: 'CANCEL_ANALYSIS' }
+  | { type: 'OFFSCREEN_ANALYZE'; payload: AnalyzePayload; ownerKey?: string }
+  | { type: 'OFFSCREEN_CANCEL'; ownerKey: string }
   | { type: 'UPDATE_TAB_STATE'; payload: TabVideoState }
   | { type: 'TAB_STATE_CHANGED'; tabId: number; payload: TabVideoState }
   | { type: 'GET_TAB_STATE'; tabId?: number }

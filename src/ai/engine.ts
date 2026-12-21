@@ -2,47 +2,26 @@ import type {
   AdSegment,
   AnalyzePayload,
   DetectionResult,
+  OnnxBackend,
 } from '../types/index.ts';
 import { detectWithChromeAi, isChromeAiAvailable } from './chrome-ai.ts';
+import { finalizeSegments, mergeSegments } from './fast-pass.ts';
 import { fuseLocalSignals } from './heuristics.ts';
-import { createLocalOnnxAdapter, type LocalOnnxEngine } from './onnx-adapter.ts';
+import {
+  createLocalOnnxAdapter,
+  type LocalOnnxEngine,
+  type OnnxRunOptions,
+} from './onnx-adapter.ts';
+import { detectTagIslandSegments } from './tag-island.ts';
+
+export { finalizeSegments, mergeSegments, runFastLocalPass } from './fast-pass.ts';
 
 const sharedOnnxEngine: LocalOnnxEngine = createLocalOnnxAdapter();
-
-function mergeSegments(primary: AdSegment[], secondary: AdSegment[]): AdSegment[] {
-  const all = [...primary, ...secondary].sort((a, b) => a.start - b.start);
-  const merged: AdSegment[] = [];
-
-  for (const seg of all) {
-    const prev = merged[merged.length - 1];
-    if (prev && seg.start <= prev.end + 6) {
-      // Overlapping segments from two engines: boost confidence & refine boundaries.
-      const prevIsAi = prev.source === 'chrome-ai' || prev.source === 'onnx-local';
-      const currIsAi = seg.source === 'chrome-ai' || seg.source === 'onnx-local';
-      const prevIsVerifiedAirdrop = prev.source === 'danmaku-spike' && prev.confidence >= 0.8;
-      if (currIsAi && !prevIsAi) {
-        prev.start = Math.min(prev.start, seg.start);
-        prev.end = prevIsVerifiedAirdrop ? Math.max(prev.end, seg.end) : seg.end;
-        prev.source = seg.source;
-      } else {
-        prev.start = Math.min(prev.start, seg.start);
-        prev.end = Math.max(prev.end, seg.end);
-      }
-      prev.confidence = Math.min(0.99, Number((Math.max(prev.confidence, seg.confidence) + 0.08).toFixed(2)));
-      if (!prev.reason.includes(seg.reason)) {
-        prev.reason = `${prev.reason} + ${seg.reason}`;
-      }
-    } else {
-      merged.push({ ...seg });
-    }
-  }
-
-  return merged;
-}
 
 export async function analyzeVideoOnDevice(
   payload: AnalyzePayload,
   onnxEngine: LocalOnnxEngine = sharedOnnxEngine,
+  runOptions?: OnnxRunOptions,
 ): Promise<DetectionResult> {
   const startedAt = performance.now();
   const { video, subtitles, danmaku, comments, config } = payload;
@@ -59,15 +38,18 @@ export async function analyzeVideoOnDevice(
 
   const enginesUsed: string[] = ['多信号融合'];
 
-  // Layer 2: Bundled local ONNX neural model (runs locally via onnxruntime-web WASM).
+  // Layer 2: Bundled local ONNX neural model (WebGPU / native CPU / WASM).
   let onnxModelLoaded = false;
+  let onnxBackend: OnnxBackend = 'none';
   let onnxModelName: string | undefined;
   let onnxElapsedMs: number | undefined;
   let onnxError: string | undefined;
+  let onnxCueProbs: Float32Array | undefined;
 
   if (config.enableOnnxModel) {
     onnxModelLoaded = await onnxEngine.init();
     const st = onnxEngine.getStatus();
+    onnxBackend = st.backend;
     if (onnxModelLoaded) {
       onnxModelName = st.modelName ?? 'ONNX';
       if (subtitles.length > 0) {
@@ -76,7 +58,9 @@ export async function analyzeVideoOnDevice(
           subtitles,
           video.duration,
           config.enableDanmakuFusion ? danmaku : undefined,
+          runOptions,
         );
+        onnxCueProbs = onnxEngine.getLastCueProbs?.() ?? undefined;
         onnxElapsedMs = Math.max(1, Math.round(performance.now() - onnxStart));
         if (onnxSegs.length > 0) {
           segments = mergeSegments(segments, onnxSegs);
@@ -85,6 +69,23 @@ export async function analyzeVideoOnDevice(
       }
     } else if (st.error) {
       onnxError = st.error;
+    }
+  }
+
+  // Layer 2.5: Off-title tag island cross-validation (catches CTA-free soft integrations).
+  if (config.enableTagIsland && video.tags && video.tags.length > 0 && subtitles.length > 0) {
+    const tagSegs = detectTagIslandSegments({
+      video,
+      subtitles,
+      danmaku,
+      comments,
+      onnxProbs: onnxCueProbs,
+      enableDanmaku: config.enableDanmakuFusion,
+      enableComments: config.enableCommentAirdrop,
+    });
+    if (tagSegs.length > 0) {
+      segments = mergeSegments(segments, tagSegs);
+      enginesUsed.push('标签孤岛校验');
     }
   }
 
@@ -98,13 +99,7 @@ export async function analyzeVideoOnDevice(
     enginesUsed.push('Chrome内置AI');
   }
 
-  const filtered = segments
-    .filter((s) => s.confidence >= config.minConfidence && s.end - s.start >= 6)
-    .map((s) => ({
-      ...s,
-      start: Math.max(0, Number(s.start.toFixed(1))),
-      end: Math.min(video.duration > 0 ? video.duration : s.end, Number(s.end.toFixed(1))),
-    }));
+  const filtered = finalizeSegments(segments, config.minConfidence, video.duration);
 
   const elapsedMs = Math.max(1, Math.round(performance.now() - startedAt));
 
@@ -120,6 +115,7 @@ export async function analyzeVideoOnDevice(
       elapsedMs,
       chromeAiAvailable,
       onnxModelLoaded,
+      onnxBackend,
       onnxModelName,
       onnxElapsedMs,
       onnxError,

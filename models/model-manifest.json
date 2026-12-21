@@ -1,12 +1,12 @@
 {
-  "name": "mmBERT-Sponsor-Sharp-INT8",
-  "version": "2.3.0",
+  "name": "mmBERT-Sponsor-Sharp-Q4",
+  "version": "2.4.0",
   "architecture": "long-context-token-v1",
-  "onnxFile": "sponsor-mmbert-int8.onnx",
+  "onnxFile": "sponsor-mmbert-q4.onnx",
   "maxLength": 1024,
   "windowRadius": 0,
   "enterThreshold": 0.7,
-  "stayThreshold": 0.58,
+  "stayThreshold": 0.68,
   "multimodalDanmaku": false,
   "tokenizerFile": "tokenizer.json"
 }

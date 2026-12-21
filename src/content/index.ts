@@ -1,5 +1,4 @@
-import { analyzeVideoOnDevice } from '../ai/engine.ts';
-import { fuseLocalSignals } from '../ai/heuristics.ts';
+import { analyzeVideoOnDevice, runFastLocalPass } from '../ai/engine.ts';
 import {
   fetchDanmaku,
   fetchSubtitles,
@@ -8,6 +7,11 @@ import {
   parseBvidFromUrl,
 } from '../bilibili/api.ts';
 import { SkipController } from '../bilibili/skip-controller.ts';
+import {
+  formatFastBadgeText,
+  formatReadyBadgeText,
+  partitionSegments,
+} from '../shared/meta.ts';
 import {
   DEFAULT_CONFIG,
   type DetectionResult,
@@ -98,7 +102,7 @@ class BiliSkipContentApp {
 
       if (msg.type === 'REANALYZE_ACTIVE') {
         this.currentKey = '';
-        void this.checkAndAnalyzeCurrentUrl();
+        void this.checkAndAnalyzeCurrentUrl(true);
         sendResponse({ ok: true });
         return true;
       }
@@ -118,6 +122,9 @@ class BiliSkipContentApp {
 
     window.addEventListener('popstate', onPotentialChange);
     window.addEventListener('hashchange', onPotentialChange);
+    window.addEventListener('pagehide', () => {
+      this.cancelActiveAnalysis();
+    });
     // Lightweight poll catches Bilibili's SPA history.pushState without monkey-patching window.history.
     window.setInterval(onPotentialChange, 900);
   }
@@ -139,11 +146,13 @@ class BiliSkipContentApp {
 
     if (this.videoEl) {
       this.videoEl.removeEventListener('timeupdate', this.onTimeUpdate);
+      this.videoEl.removeEventListener('seeked', this.onTimeUpdate);
       this.videoEl.removeEventListener('loadedmetadata', this.onMetadataLoaded);
     }
 
     this.videoEl = el;
     this.videoEl.addEventListener('timeupdate', this.onTimeUpdate);
+    this.videoEl.addEventListener('seeked', this.onTimeUpdate);
     this.videoEl.addEventListener('loadedmetadata', this.onMetadataLoaded);
   }
 
@@ -153,13 +162,19 @@ class BiliSkipContentApp {
 
   private onTimeUpdate = (): void => {
     if (!this.config.enabled || !this.videoEl) return;
-    const decision = this.controller.evaluate(this.videoEl.currentTime, this.config.autoSkip);
+    const duration =
+      Number.isFinite(this.videoEl.duration) && this.videoEl.duration > 0
+        ? this.videoEl.duration
+        : this.currentVideo?.duration;
+    const decision = this.controller.evaluate(this.videoEl.currentTime, this.config.autoSkip, {
+      duration,
+    });
     if (!decision.shouldSkip || !decision.segment || decision.targetTime === undefined) return;
 
     const beforeTime = this.videoEl.currentTime;
     const target = Math.min(
-      Number.isFinite(this.videoEl.duration) && this.videoEl.duration > 0
-        ? this.videoEl.duration - 0.5
+      duration && duration > 0
+        ? duration - 0.5
         : decision.targetTime,
       decision.targetTime,
     );
@@ -229,21 +244,31 @@ class BiliSkipContentApp {
       });
   }
 
-  private async checkAndAnalyzeCurrentUrl(): Promise<void> {
+  private cancelActiveAnalysis(): void {
+    chrome.runtime
+      .sendMessage({ type: 'CANCEL_ANALYSIS' } satisfies RuntimeMessage)
+      .catch(() => {
+        // Ignore transient worker errors
+      });
+  }
+
+  private async checkAndAnalyzeCurrentUrl(force = false): Promise<void> {
     const parsed = parseBvidFromUrl(location.href);
     if (!parsed) {
+      this.cancelActiveAnalysis();
       this.overlay.clear();
       return;
     }
 
     const key = `${parsed.bvid}#p${parsed.page}`;
-    if (key === this.currentKey) {
+    if (!force && key === this.currentKey) {
       this.attachVideoListener();
       return;
     }
 
     this.currentKey = key;
     const token = ++this.runToken;
+    this.cancelActiveAnalysis();
 
     this.controller.reset();
     this.overlay.clear();
@@ -273,14 +298,14 @@ class BiliSkipContentApp {
 
       // Phase 1 (<10ms): Instant local signal pass (danmaku timestamp-echo, comments, strong CTAs)
       // renders progress markers & arms skip controller immediately while mmBERT runs asynchronously.
-      const fastSegments = fuseLocalSignals({
+      const payload = {
+        video,
         subtitles,
         danmaku,
         comments,
-        duration: video.duration,
-        enableDanmaku: this.config.enableDanmakuFusion,
-        enableComments: this.config.enableCommentAirdrop,
-      }).filter((s) => s.confidence >= this.config.minConfidence && s.end - s.start >= 6);
+        config: this.config,
+      };
+      const fastSegments = runFastLocalPass(payload);
 
       if (fastSegments.length > 0) {
         this.controller.setSegments(fastSegments);
@@ -301,37 +326,34 @@ class BiliSkipContentApp {
         };
         this.refreshOverlay();
         this.publishTabState({ status: 'analyzing', video, result: this.currentResult });
-        this.overlay.showStatusBadge(
-          `B站跳恰饭 · 秒级预标记 ${fastSegments.length} 处，精修中...`,
-          0,
-        );
+        this.overlay.showStatusBadge(formatFastBadgeText(fastSegments), 0);
       } else {
         this.publishTabState({ status: 'analyzing', video });
         this.overlay.showStatusBadge('B站跳恰饭 · 端侧分析中...', 0);
       }
 
-      const payload = {
-        video,
-        subtitles,
-        danmaku,
-        comments,
-        config: this.config,
-      };
-
       // Prefer running AI inference inside the isolated MV3 Offscreen Document + Worker,
       // with seamless local fallback so detection never fails.
       let result: DetectionResult | null = null;
+      let cancelled = false;
       try {
         const response = (await chrome.runtime.sendMessage({
           type: 'ANALYZE_VIDEO',
           payload,
-        } satisfies RuntimeMessage)) as { ok: boolean; result?: DetectionResult } | undefined;
-        if (response?.ok && response.result) {
+          force,
+        } satisfies RuntimeMessage)) as
+          | { ok: boolean; result?: DetectionResult; cancelled?: boolean }
+          | undefined;
+        if (response?.cancelled) {
+          cancelled = true;
+        } else if (response?.ok && response.result) {
           result = response.result;
         }
       } catch {
         // Fallback below
       }
+
+      if (cancelled || token !== this.runToken) return;
 
       if (!result) {
         result = await analyzeVideoOnDevice(payload);
@@ -349,19 +371,12 @@ class BiliSkipContentApp {
         video,
         result,
       });
-      this.recordUsage({ kind: 'video_scanned', hasAd: result.segments.length > 0 });
-
-      if (result.segments.length > 0) {
-        this.overlay.showStatusBadge(
-          `B站跳恰饭 · 识别到 ${result.segments.length} 处恰饭`,
-          4500,
-        );
-      } else {
-        this.overlay.showStatusBadge(
-          `B站跳恰饭 · 未检测到恰饭`,
-          2800,
-        );
-      }
+      const { skipSegments } = partitionSegments(result.segments);
+      this.recordUsage({ kind: 'video_scanned', hasAd: skipSegments.length > 0 });
+      this.overlay.showStatusBadge(
+        formatReadyBadgeText(result.segments),
+        result.segments.length > 0 ? 4500 : 2800,
+      );
 
       // Re-attach once player UI finishes hydrating (Bilibili sometimes rebuilds progress bar DOM).
       window.setTimeout(() => {

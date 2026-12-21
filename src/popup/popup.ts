@@ -1,5 +1,14 @@
 import { formatTime } from '../bilibili/skip-controller.ts';
 import {
+  formatDurationCompact,
+  onnxBackendLabel,
+  partitionSegments,
+  SENSITIVITY_PRESETS,
+  sourceLabelOf,
+  thresholdToMode,
+  type SensitivityMode,
+} from '../shared/meta.ts';
+import {
   DEFAULT_CONFIG,
   DEFAULT_USAGE_STATS,
   type DetectorConfig,
@@ -7,35 +16,6 @@ import {
   type TabVideoState,
   type UsageStats,
 } from '../types/index.ts';
-
-type SensitivityMode = 'conservative' | 'balanced' | 'aggressive';
-
-const SENSITIVITY_PRESETS: Record<
-  SensitivityMode,
-  { label: string; threshold: number; hint: string }
-> = {
-  conservative: {
-    label: '保守',
-    threshold: 0.82,
-    hint: '仅跳过高确定性广告，最大程度避免误切正片',
-  },
-  balanced: {
-    label: '均衡',
-    threshold: 0.75,
-    hint: '兼顾召回与极低误切，适合大多数视频（推荐）',
-  },
-  aggressive: {
-    label: '激进',
-    threshold: 0.65,
-    hint: '尽量捕获软植入与全片广告，偶有误切可一键撤销',
-  },
-};
-
-function thresholdToMode(minConfidence: number): SensitivityMode {
-  if (minConfidence >= 0.8) return 'conservative';
-  if (minConfidence <= 0.69) return 'aggressive';
-  return 'balanced';
-}
 
 function $<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -63,16 +43,6 @@ async function updateConfig(patch: Partial<DetectorConfig>): Promise<void> {
     type: 'SET_CONFIG',
     payload: patch,
   } satisfies RuntimeMessage);
-}
-
-function formatDurationCompact(sec: number): string {
-  const s = Math.max(0, Math.round(sec));
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  if (m < 60) return rem > 0 ? `${m}分${rem}秒` : `${m}分`;
-  const h = Math.floor(m / 60);
-  return `${h}时${m % 60}分`;
 }
 
 function renderSensitivityUI(mode: SensitivityMode): void {
@@ -131,12 +101,19 @@ function renderState(state: TabVideoState): void {
   if (!result) return;
 
   if (state.status === 'ready') {
-    const activeSegs = result.segments.filter((s) => !s.ignored);
-    const totalSkipSec = activeSegs.reduce((sum, s) => sum + Math.max(0, s.end - s.start), 0);
-    if (activeSegs.length > 0) {
+    const { skipSegments, markSegments } = partitionSegments(result.segments);
+    const totalSkipSec = skipSegments.reduce((sum, s) => sum + Math.max(0, s.end - s.start), 0);
+    if (skipSegments.length > 0) {
       pill.classList.add('status-pill--warn');
-      statusText.textContent = `发现 ${activeSegs.length} 处恰饭`;
+      statusText.textContent =
+        markSegments.length > 0
+          ? `发现 ${skipSegments.length} 处恰饭 · ${markSegments.length} 处仅标记`
+          : `发现 ${skipSegments.length} 处恰饭`;
       summaryEl.textContent = `共可跳过 ${formatDurationCompact(totalSkipSec)} · 点击时间可跳转`;
+    } else if (markSegments.length > 0) {
+      pill.classList.add('status-pill--warn');
+      statusText.textContent = `标记 ${markSegments.length} 处疑似植入`;
+      summaryEl.textContent = '仅在进度条浅色标记，不会自动跳过；可按需点击手动跳过';
     } else if (result.segments.length > 0) {
       pill.classList.add('status-pill--ok');
       statusText.textContent = '已忽略全部片段';
@@ -150,8 +127,10 @@ function renderState(state: TabVideoState): void {
   }
 
   // Developer diagnostics live neatly inside the collapsed Advanced drawer.
+  const backendName = onnxBackendLabel(result.stats.onnxBackend);
+  const backendSuffix = backendName ? `(${backendName})` : '';
   const onnxLabel = result.stats.onnxModelLoaded
-    ? `ONNX: ${result.stats.onnxModelName ?? '已加载'}${result.stats.onnxElapsedMs ? ` (${result.stats.onnxElapsedMs}ms)` : ''}`
+    ? `ONNX${backendSuffix}: ${result.stats.onnxModelName ?? '已加载'}${result.stats.onnxElapsedMs ? ` (${result.stats.onnxElapsedMs}ms)` : ''}`
     : result.stats.onnxError
       ? `ONNX失败: ${result.stats.onnxError.slice(0, 26)}`
       : 'ONNX: 未启用';
@@ -171,8 +150,13 @@ function renderState(state: TabVideoState): void {
   }
 
   for (const seg of result.segments) {
+    const isMarkOnly = seg.action === 'mark';
     const row = document.createElement('div');
-    row.className = seg.ignored ? 'segment-item segment-item--ignored' : 'segment-item';
+    row.className = seg.ignored
+      ? 'segment-item segment-item--ignored'
+      : isMarkOnly
+        ? 'segment-item segment-item--mark'
+        : 'segment-item';
 
     const info = document.createElement('div');
     info.className = 'segment-info';
@@ -195,19 +179,17 @@ function renderState(state: TabVideoState): void {
 
     head.appendChild(timeBtn);
     head.appendChild(durBadge);
+    if (isMarkOnly) {
+      const markBadge = document.createElement('span');
+      markBadge.className = 'segment-badge-mark';
+      markBadge.textContent = '仅标记';
+      head.appendChild(markBadge);
+    }
 
     const sub = document.createElement('div');
     sub.className = 'segment-sub';
     const pct = Math.round(seg.confidence * 100);
-    const sourceLabel =
-      seg.source === 'onnx-local'
-        ? '端侧 AI 识别'
-        : seg.source === 'danmaku-spike'
-          ? '弹幕坐标回声校验'
-          : seg.source === 'chrome-ai'
-            ? 'Chrome AI 识别'
-            : '多信号融合识别';
-    sub.textContent = `${sourceLabel} · 置信 ${pct}%`;
+    sub.textContent = `${sourceLabelOf(seg.source)} · 置信 ${pct}%`;
     sub.title = seg.reason;
 
     info.appendChild(head);
@@ -216,15 +198,23 @@ function renderState(state: TabVideoState): void {
     const toggleBtn = document.createElement('button');
     toggleBtn.type = 'button';
     toggleBtn.className = 'btn-ghost';
-    toggleBtn.textContent = seg.ignored ? '恢复' : '不跳过';
-    toggleBtn.addEventListener('click', async () => {
-      await sendToActiveTab({
-        type: 'TOGGLE_SEGMENT_IGNORE',
-        segmentId: seg.id,
-        ignored: !seg.ignored,
+    if (isMarkOnly) {
+      toggleBtn.textContent = '手动跳过';
+      toggleBtn.title = '跳转到此片段结尾';
+      toggleBtn.addEventListener('click', () => {
+        void sendToActiveTab({ type: 'JUMP_TO_TIME', time: seg.end });
       });
-      await refreshState();
-    });
+    } else {
+      toggleBtn.textContent = seg.ignored ? '恢复' : '不跳过';
+      toggleBtn.addEventListener('click', async () => {
+        await sendToActiveTab({
+          type: 'TOGGLE_SEGMENT_IGNORE',
+          segmentId: seg.id,
+          ignored: !seg.ignored,
+        });
+        await refreshState();
+      });
+    }
 
     row.appendChild(info);
     row.appendChild(toggleBtn);
@@ -292,6 +282,7 @@ async function initPopup(): Promise<void> {
   const toggleChromeAi = $<HTMLInputElement>('toggle-chromeai');
   const toggleDanmaku = $<HTMLInputElement>('toggle-danmaku');
   const toggleComment = $<HTMLInputElement>('toggle-comment');
+  const toggleTagIsland = $<HTMLInputElement>('toggle-tagisland');
   const btnReanalyze = $<HTMLButtonElement>('btn-reanalyze');
 
   toggleEnabled.checked = cfg.enabled;
@@ -300,6 +291,7 @@ async function initPopup(): Promise<void> {
   toggleChromeAi.checked = cfg.enableChromeAI;
   toggleDanmaku.checked = cfg.enableDanmakuFusion;
   toggleComment.checked = cfg.enableCommentAirdrop;
+  toggleTagIsland.checked = cfg.enableTagIsland;
   renderSensitivityUI(thresholdToMode(cfg.minConfidence));
 
   toggleEnabled.addEventListener('change', () => updateConfig({ enabled: toggleEnabled.checked }));
@@ -317,6 +309,9 @@ async function initPopup(): Promise<void> {
   );
   toggleComment.addEventListener('change', () =>
     updateConfig({ enableCommentAirdrop: toggleComment.checked }),
+  );
+  toggleTagIsland.addEventListener('change', () =>
+    updateConfig({ enableTagIsland: toggleTagIsland.checked }),
   );
 
   const segButtons = document.querySelectorAll<HTMLButtonElement>('#sensitivity-group .seg-btn');

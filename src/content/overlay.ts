@@ -45,10 +45,13 @@ export class PlayerOverlay {
       const bar = document.createElement('div');
       bar.className = seg.ignored
         ? 'biliskip-progress-segment biliskip-progress-segment--ignored'
+        : seg.action === 'mark'
+          ? 'biliskip-progress-segment biliskip-progress-segment--mark'
         : 'biliskip-progress-segment';
       bar.style.left = `${leftPct}%`;
       bar.style.width = `${widthPct}%`;
-      bar.title = `恰饭片段 ${formatTime(seg.start)}-${formatTime(seg.end)} (${Math.round(seg.confidence * 100)}%) · ${seg.reason}`;
+      const prefix = seg.action === 'mark' ? '疑似植入（仅标记，不自动跳过）' : '恰饭片段';
+      bar.title = `${prefix} ${formatTime(seg.start)}-${formatTime(seg.end)} (${Math.round(seg.confidence * 100)}%) · ${seg.reason}`;
       layer.appendChild(bar);
     }
 

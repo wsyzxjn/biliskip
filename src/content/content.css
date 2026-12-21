@@ -23,6 +23,14 @@
   box-shadow: none;
 }
 
+.biliskip-progress-segment--mark {
+  background: repeating-linear-gradient(
+    135deg,
+    rgba(254, 240, 138, 0.62) 0 4px,
+    rgba(254, 240, 138, 0.28) 4px 8px
+  );
+  box-shadow: none;
+}
 .biliskip-toast {
   position: absolute;
   right: 18px;
