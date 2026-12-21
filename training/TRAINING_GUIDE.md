@@ -42,20 +42,21 @@ python3 training/train_transformer_onnx.py --preset electra-small --mirror --epo
 * `--mirror` 会自动切换国内高速镜像 `hf-mirror.com`。
 * 训练完成后自动产出 `models/sponsor-electra-int8.onnx`（~13 MB）+ `models/vocab.txt` + `models/model-manifest.json`。
 
-### 方案 C：微调 2025 新一代 `mmBERT-small`（旗舰效果：8,192 长上下文看全片，~40MB INT8）
+### 方案 C：微调 2025 新一代 `mmBERT-small`（旗舰效果：8,192 长上下文看全片，~34MB Q4 WebGPU 友好）
 一次性通读整期 15 分钟视频的全部字幕，全局对比出恰饭转场，误杀率最低：
 ```bash
 pip install -r training/requirements.txt
 python3 training/train_transformer_onnx.py --preset mmbert-small --mirror --epochs 5
 ```
-* 完成后自动产出 `models/sponsor-mmbert-int8.onnx`（~40 MB）+ `models/tokenizer.json` + `models/model-manifest.json`。
+* 完成后默认自动产出 `models/sponsor-mmbert-q4.onnx`（~34 MB，4-bit `MatMulNBits` 量化，支持 Chrome WebGPU、BiliLoader 原生加速与 WASM 回退）+ `models/tokenizer.json` + `models/model-manifest.json`；如需导出动态 INT8 可附加 `--quant int8`。
 
 ---
 
-## 第三步：一键打包进 Chrome 插件
+## 第三步：一键打包进 Chrome 扩展或 BiliLoader 插件
 
 ```bash
-npm run build
+npm run build              # Chrome 扩展 -> dist/
+npm run install:bililoader # BiliLoader 桌面端插件 -> ~/.config/BiliLoader/plugins/biliskip
 ```
 
-打开 `chrome://extensions/` 点击 **BiliSkip AI** 卡片的刷新按钮，点开插件弹窗就能看到新的端侧模型名（如 `ElectraSmall-Sponsor-INT8` 或 `mmBERT-Sponsor-8K-INT8`）生效！
+打开 `chrome://extensions/` 点击 **B站跳恰饭** 卡片的刷新按钮，或重启 BiliLoader 客户端，就能看到新的端侧模型名（如 `ElectraSmall-Sponsor-INT8` 或 `mmBERT-Sponsor-Sharp-Q4`）生效！

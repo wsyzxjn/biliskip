@@ -12,7 +12,8 @@
 git clone https://github.com/wsyzxjn/biliskip.git
 cd biliskip
 npm install
-npm run build
+npm run build              # 构建 Chrome 扩展 -> dist/
+npm run install:bililoader # 构建并安装 BiliLoader 插件 -> ~/.config/BiliLoader/plugins/biliskip
 ```
 
 构建产物输出在 `dist/` 目录，可在 `chrome://extensions/` 中点击「加载已解压的扩展程序」选择 `dist/` 进行调试。
@@ -20,9 +21,11 @@ npm run build
 常用开发命令：
 
 ```bash
-npm run typecheck   # TypeScript 严格类型检查
-npm test            # 运行全部单元测试（含真实 ONNX Runtime Web WASM 推理测试）
-npm run watch       # 监听源码变更自动重新构建
+npm run typecheck         # TypeScript 严格类型检查
+npm test                  # 运行全部单元测试（含真实 ONNX 推理、标签孤岛、缓存与取消队列测试）
+npm run watch             # 监听源码变更自动重新构建 Chrome 扩展
+npm run build:store       # 构建 Chrome Web Store 发布包（精简开发入口）
+npm run build:bililoader  # 仅构建 BiliLoader 插件 -> dist-bililoader/
 ```
 
 ---
@@ -34,44 +37,61 @@ biliskip/
 ├── manifest.json                 # Chrome MV3 清单（Offscreen + wasm-unsafe-eval）
 ├── icons/                        # 扩展图标（16 / 48 / 128 / 512px 透明圆角 PNG）
 ├── models/
-│   ├── sponsor-mmbert-int8.onnx  # QUInt8 逐通道量化长上下文 mmBERT 模型
+│   ├── sponsor-mmbert-q4.onnx    # 4-bit (block_size=32) MatMulNBits 长上下文 mmBERT 模型
 │   ├── tokenizer.json            # 裁剪后的中英 B 站词表分词器
 │   └── model-manifest.json       # 模型架构与滞回解码阈值配置
 ├── src/
 │   ├── ai/
-│   │   ├── engine.ts             # 双流加法晚融合调度器
-│   │   ├── onnx-adapter.ts       # onnxruntime-web SIMD WASM 推理 + 自适应边界重居中
+│   │   ├── engine.ts             # 多流融合调度器（启发式 + ONNX + 标签孤岛 + Chrome AI）
+│   │   ├── fast-pass.ts          # 零 ONNX 依赖的 Phase 1 快速本地预标与片段合并
+│   │   ├── onnx-adapter.ts       # 统一 ONNX 推理适配器（WebGPU / Native / WASM + 协作取消）
+│   │   ├── webgpu-runtime.ts     # Chrome WebGPU (Asyncify) 探测与运行时加载
+│   │   ├── worker-queue.ts       # 双端共享串行单飞队列与按窗口/标签页覆盖取消
 │   │   ├── tokenizer.ts          # 零依赖纯 TS HfJsonTokenizer & WordPieceTokenizer
 │   │   ├── heuristics.ts         # 零关键词弹幕时间回声校验 + 评论/字幕本地融合
+│   │   ├── tag-island.ts         # 非标题标签孤岛交叉识别与分级降权（skip / mark）
 │   │   └── chrome-ai.ts          # 可选 Chrome 内置 Gemini Nano 增强
-│   ├── bilibili/                 # 纯 TS WBI 签名、字幕/弹幕/评论拉取、跳过状态机
-│   ├── background/               # MV3 Service Worker（15s 推理保活 + session 持久化）
-│   ├── offscreen/                # Offscreen Document + 独立 Web Worker
+│   ├── shared/
+│   │   ├── meta.ts               # 双端共享灵敏度预设、来源/后端文案、统计与分级辅助
+│   │   └── cache.ts              # 双端共享持久化 LRU 结果缓存（150 条 / 7 天 TTL）
+│   ├── bilibili/                 # 可注入传输层的 B 站 API、WBI 签名、重复跳过状态机
+│   ├── bililoader/               # BiliLoader 桌面插件外壳（主进程 IPC/Worker、单多窗口兼容、底栏观测面板）
+│   ├── background/               # MV3 Service Worker（结果缓存 + 取消转发 + 15s 保活）
+│   ├── offscreen/                # Offscreen Document + WebGPU/WASM 独立 Web Worker
 │   ├── content/                  # SPA 路由监听、进度条标记、撤销 Toast、双阶段渐进渲染
 │   ├── popup/                    # 极简主界面 + 折叠式开发者抽屉
 │   └── collector/                # 免 Cookie 复用登录态的端侧训练数据采集台
 ├── training/                     # 词表裁剪、微调训练与 ONNX 导出脚本
-├── scripts/                      # esbuild 构建脚本与端到端基准评测脚本
+├── scripts/                      # Chrome / BiliLoader 双端构建脚本与端到端基准评测脚本
 └── tests/                        # 单元测试套件
 ```
 
 ### 检测管线说明
 
-1. **双阶段渐进渲染（Instant Layer-1）**：打开视频拉取字幕、弹幕、评论后，先在 `< 20ms` 内运行本地多信号与零关键词「时间坐标-落点回声」校验，命中即立刻画出进度条黄条并激活跳过。
-2. **长上下文端侧神经网络（Layer-2）**：在 MV3 Offscreen Web Worker 中通过 `onnxruntime-web` 运行 `mmBERT-Sponsor-Sharp-INT8`（连续 `1024-token` 上下文），对靠近分块边界的候选片段自动执行一次居中无截断前向推理，最后通过双向滞回解码输出平滑起止点并与 Layer-1 做加法晚融合。
+1. **双阶段渐进渲染（Instant Layer-1）**：打开视频拉取 `view/detail`（含标签与简介）、字幕、弹幕与热评后，先在 `< 20ms` 内运行本地多信号、零关键词「时间坐标-落点回声」与非标题标签孤岛预标，命中即立刻画出进度条标记并激活跳过。
+2. **长上下文端侧神经网络（Layer-2）**：
+   - 统一运行 4-bit 量化模型 `mmBERT-Sponsor-Sharp-Q4`（`34 MB`，`block_size=32` `MatMulNBits` + 4-bit 词表，连续 `1024-token` 上下文，自适应边界重居中，滞回阈值 `enter=0.70 / stay=0.68`）。
+   - **Chrome 扩展**在 Offscreen Web Worker 中优先使用 `onnxruntime-web/webgpu`（GPU 硬件加速），无 WebGPU 或运行时异常时自动回退至 `onnxruntime-web/wasm`。
+   - **BiliLoader 桌面插件**在 Electron 主进程 `worker_threads` 中优先使用单线程原生 `onnxruntime-node`，回退至 WASM；两端共用串行可取消队列与 7 天持久化 LRU 缓存。
+3. **非标题标签孤岛交叉校验与分级动作（Layer-2.5）**：提取未出现在标题/简介中的活动话题或同源品牌词干标签，在字幕时间轴聚出局部孤岛并结合弹幕商单反应、ONNX 相对基线共振或推广语境防误杀；仅靠置顶带货蓝链或弱信号命中的片段降级为 `action: 'mark'`（浅黄斜纹仅提示，不自动跳过），避免误切融入正片的工具/产品演示。
 
 ---
 
 ## 3. 端到端离线评测基准
 
-在 51 条严格视频级隔离的留出真实 B 站视频（含 21 位训练集未出现过的全新 UP 主）上运行完整生产管线 `analyzeVideoOnDevice`：
+在 51 条严格视频级隔离的留出真实 B 站视频（30 条恰饭 + 21 条干净无标，含 21 位训练集未出现过的全新 UP 主）上运行完整生产管线 `analyzeVideoOnDevice`（模型：`mmBERT-Sponsor-Sharp-Q4`，`enter=0.70 / stay=0.68`）：
 
-| 评测维度 | 恰饭命中率（原始 / 人工核查校正） | 平均 IoU | 起 / 终点中位误差 | 平均误切正片 |
-| --- | --- | --- | --- | --- |
-| 全量留出集（字幕 + 弹幕） | 29/30 (96.7%) / 29/29 (100%) | 0.835 | 2.0s / 0.7s | 3.0s |
-| 冷启动新视频（0 弹幕 0 评论） | 29/30 (96.7%) / 29/29 (100%) | 0.820 | 2.0s / 1.0s | 2.4s |
-| 全新未见过 UP 主（21 位零样本盲测） | 12/13 (92.3%) / 12/12 (100%) | 0.780 | 1.9s / 0.7s | 4.2s |
-| 长视频（> 15 分钟） | 14/14 (100%) | 0.927 | 1.9s / 0.3s | 2.1s |
+| 评测维度 | 恰饭召回（IoU ≥ 0.35） | 干净视频零误报 | 平均 IoU | 起 / 终点中位误差 | 平均误切正片 |
+| --- | --- | --- | --- | --- | --- |
+| 全量留出集（字幕 + 弹幕） | 28/30 (93.3%) | 19/21 (90.5%) | 0.824 | 2.1s / 0.7s | 4.3s |
+| 冷启动新视频（0 弹幕 0 评论） | 28/30 (93.3%) | 20/21 (95.2%) | — | — | 3.7s |
+| 全新未见过 UP 主（零样本盲测） | 12/13 (92.3%) | — | — | — | 6.5s |
+
+**实测推理耗时（42 分钟长视频 / 1349 条字幕，Apple Silicon）**
+
+- Chrome 扩展（WebGPU 热态）：**~5.0s**（对比旧纯 WASM 43–55s 提速 ~8.5–11×）
+- BiliLoader 桌面插件（原生 `onnxruntime-node` 单线程）：**~11.0s**
+- 持久化缓存重访：**0ms**
 
 复现评测命令（需先在 `training/data/` 准备数据集与留出 ID 列表）：
 
@@ -97,15 +117,17 @@ python3 -m venv .venv
 .venv/bin/python training/prune_mmbert.py --mirror
 
 # 2. 开启 Boundary-Aware Loss（边界 ±15s 硬负样本 2.5x 惩罚）+ Short-Crop 短片增强微调
-#    训练完成后自动导出 QUInt8 逐通道量化 ONNX 至 models/
+#    mmbert-small 默认导出 WebGPU 友好的 4-bit MatMulNBits (block_size=32) ONNX 至 models/
+#    如需导出动态 INT8 可额外传 --quant int8
 .venv/bin/python training/train_transformer_onnx.py \
   --preset mmbert-small \
   --local-model training/base_cache/mmbert-small-zh \
   --sharp-boundaries \
   --epochs 4
 
-# 3. 重新打包扩展
+# 3. 重新打包 Chrome 扩展 / 安装 BiliLoader 插件
 npm run build
+npm run install:bililoader
 ```
 
 更多训练细节可参考 [training/TRAINING_GUIDE.md](../training/TRAINING_GUIDE.md)。
