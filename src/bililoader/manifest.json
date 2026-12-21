@@ -1,0 +1,14 @@
+{
+  "manifest_version": 1,
+  "id": "biliskip",
+  "type": "extension",
+  "name": "B站跳恰饭 (BiliSkip)",
+  "version": "0.3.0",
+  "description": "纯端侧离线 AI（ONNX + 弹幕回声融合），实时识别并自动跳过 B 站视频中的商业恰饭片段。",
+  "assets": "./assets",
+  "injects": {
+    "main": "./src/main.js",
+    "preload": "./src/preload.js",
+    "renderer": "./src/renderer.js"
+  }
+}

@@ -1,5 +1,6 @@
 node_modules/
 dist/
+dist-bililoader/
 .venv/
 .DS_Store
 __pycache__/

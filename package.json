@@ -7,6 +7,8 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "build:store": "node scripts/build.mjs --release",
+    "build:bililoader": "node scripts/build-bililoader.mjs",
+    "install:bililoader": "node scripts/build-bililoader.mjs --install",
     "watch": "node scripts/build.mjs --watch",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test tests/*.test.ts"
@@ -18,5 +20,8 @@
   },
   "dependencies": {
     "onnxruntime-web": "^1.31.1"
+  },
+  "optionalDependencies": {
+    "onnxruntime-node": "^1.31.1"
   }
 }
