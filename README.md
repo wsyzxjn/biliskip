@@ -9,7 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wsyzxjn/biliskip/releases/latest">下载最新版</a> ·
+  <a href="https://chromewebstore.google.com/detail/chghjoebpieklcocgidkpdjagnbfonfe">Chrome 商店安装</a> ·
+  <a href="https://github.com/wsyzxjn/biliskip/releases/latest">GitHub Releases</a> ·
   <a href="#安装方法">安装方法</a> ·
   <a href="#使用说明">使用说明</a> ·
   <a href="docs/DEVELOPMENT.md">开发与模型训练文档</a>
@@ -27,6 +28,12 @@
 ## 安装方法
 
 ### Chrome 扩展
+
+#### 方式一：Chrome 应用商店在线安装（推荐）
+
+直接前往 [Chrome 应用商店 · B站跳恰饭 (BiliSkip)](https://chromewebstore.google.com/detail/chghjoebpieklcocgidkpdjagnbfonfe)，点击 **添加至 Chrome** 即可完成安装（支持 Chrome、Edge、Brave、Arc 等 Chromium 内核浏览器，后续新版本会自动更新）。
+
+#### 方式二：手动离线安装（GitHub Releases）
 
 1. 前往 [Releases 最新版本](https://github.com/wsyzxjn/biliskip/releases/latest) 下载 Chrome 扩展压缩包并解压。
 2. 在 Chrome 地址栏打开 `chrome://extensions/`，开启右上角 **开发者模式**。
