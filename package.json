@@ -8,6 +8,7 @@
     "build": "node scripts/build.mjs",
     "build:store": "node scripts/build.mjs --release",
     "build:bililoader": "node scripts/build-bililoader.mjs",
+    "build:bililoader:portable": "node scripts/build-bililoader.mjs --portable",
     "install:bililoader": "node scripts/build-bililoader.mjs --install",
     "watch": "node scripts/build.mjs --watch",
     "typecheck": "tsc --noEmit",

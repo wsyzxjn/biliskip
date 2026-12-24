@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { createBilibiliApi, type HttpGetText } from '../bilibili/api.ts';
@@ -18,6 +18,13 @@ import {
   type UsageStats,
 } from '../types/index.ts';
 import {
+  buildNativeRuntimeStatus,
+  installExtractedRuntime,
+  MAX_NATIVE_RUNTIME_BYTES,
+  removeDownloadedRuntime,
+  resolveNativeRuntimeState,
+} from './native-runtime.ts';
+import {
   BILILOADER_DEFAULT_CONFIG,
   BILILOADER_PLUGIN_ID,
   type AnalyzeVideoRequest,
@@ -25,6 +32,7 @@ import {
   type BiliLoaderPluginConfig,
   type FetchSignalsRequest,
   type FetchSignalsResponse,
+  type NativeRuntimeStatus,
 } from './types.ts';
 
 interface ElectronCookie {
@@ -34,6 +42,7 @@ interface ElectronCookie {
 
 interface ElectronNetResponse {
   statusCode: number;
+  headers?: Record<string, string | string[]>;
   on(event: 'data', listener: (chunk: Buffer) => void): void;
   on(event: 'end', listener: () => void): void;
   on(event: 'error', listener: (err: Error) => void): void;
@@ -41,7 +50,12 @@ interface ElectronNetResponse {
 
 interface ElectronNetRequest {
   setHeader(name: string, value: string): void;
+  followRedirect?: () => void;
   on(event: 'response', listener: (res: ElectronNetResponse) => void): void;
+  on(
+    event: 'redirect',
+    listener: (statusCode: number, method: string, redirectUrl: string) => void,
+  ): void;
   on(event: 'error', listener: (err: Error) => void): void;
   end(): void;
   abort(): void;
@@ -74,7 +88,12 @@ interface ElectronModule {
     ): void;
   };
   net: {
-    request(options: { url: string; method?: string; useSessionCookies?: boolean }): ElectronNetRequest;
+    request(options: {
+      url: string;
+      method?: string;
+      useSessionCookies?: boolean;
+      redirect?: 'follow' | 'error' | 'manual';
+    }): ElectronNetRequest;
   };
   session: {
     defaultSession: {
@@ -148,6 +167,9 @@ function logMsg(level: 'info' | 'warn' | 'error', message: string): void {
 const USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 const REQUEST_TIMEOUT_MS = 15000;
+const RUNTIME_DOWNLOAD_IDLE_TIMEOUT_MS = 45000;
+const RUNTIME_MAX_REDIRECTS = 5;
+const RUNTIME_STATUS_CHANNEL = 'BiliLoader.biliskip.runtimeStatus';
 
 let worker: Worker | null = null;
 let nextReqId = 1;
@@ -155,6 +177,13 @@ let ipcRegistered = false;
 let quitHookRegistered = false;
 let viewHookRegistered = false;
 let cacheLoaded = false;
+let workerNeedsRestart = false;
+let autoDownloadScheduled = false;
+let runtimeActivePhase: 'downloading' | 'extracting' | null = null;
+let runtimeDownloadedBytes = 0;
+let runtimeTotalBytes = 0;
+let runtimeLastError: string | null = null;
+let inFlightRuntimeInstall: Promise<NativeRuntimeStatus> | null = null;
 
 interface WorkerJobOutput {
   result?: DetectionResult;
@@ -315,9 +344,10 @@ function getInferenceWorker(): Worker {
   if (worker) return worker;
 
   const pluginDir = getPluginDir();
+  const dataDir = getDataDir();
   const workerPath = join(__dirname, 'worker.mjs');
   worker = new Worker(workerPath, {
-    workerData: { pluginDir },
+    workerData: { pluginDir, dataDir },
   });
 
   worker.on(
@@ -339,6 +369,9 @@ function getInferenceWorker(): Worker {
         pending.resolve({ result: msg.result, cueProbs: msg.cueProbs });
       } else {
         pending.reject(new Error(msg.error ?? 'Worker inference failed'));
+      }
+      if (workerNeedsRestart && pendingWorkerRequests.size === 0) {
+        recycleWorkerIfIdle();
       }
     },
   );
@@ -376,6 +409,307 @@ function getInferenceWorker(): Worker {
   }
 
   return worker;
+}
+
+function recycleWorkerIfIdle(): void {
+  if (!worker) {
+    workerNeedsRestart = false;
+    return;
+  }
+  if (pendingWorkerRequests.size > 0) {
+    workerNeedsRestart = true;
+    return;
+  }
+  workerNeedsRestart = false;
+  const currentWorker = worker;
+  worker = null;
+  void currentWorker.terminate();
+}
+
+function isAutoDownloadEnabled(): boolean {
+  const saved = readPluginConfig();
+  if (typeof saved.autoDownloadNativeRuntime === 'boolean') {
+    return saved.autoDownloadNativeRuntime;
+  }
+  return BILILOADER_DEFAULT_CONFIG.autoDownloadNativeRuntime;
+}
+
+function isOnnxModelEnabled(): boolean {
+  const saved = readPluginConfig();
+  if (typeof saved.enableOnnxModel === 'boolean') {
+    return saved.enableOnnxModel;
+  }
+  return BILILOADER_DEFAULT_CONFIG.enableOnnxModel;
+}
+
+function getNativeRuntimeStatus(): NativeRuntimeStatus {
+  const resolved = resolveNativeRuntimeState({
+    pluginDir: getPluginDir(),
+    dataDir: getDataDir(),
+  });
+  return buildNativeRuntimeStatus(resolved, {
+    autoDownloadEnabled: isAutoDownloadEnabled(),
+    activePhase: runtimeActivePhase,
+    downloadedBytes: runtimeActivePhase ? runtimeDownloadedBytes : undefined,
+    totalBytes: runtimeActivePhase ? runtimeTotalBytes : undefined,
+    lastError: runtimeLastError,
+  });
+}
+
+function broadcastNativeRuntimeStatus(status?: NativeRuntimeStatus): void {
+  const payload = status ?? getNativeRuntimeStatus();
+  for (const wc of webContents?.getAllWebContents() ?? []) {
+    wc.send?.(RUNTIME_STATUS_CHANNEL, payload);
+  }
+}
+
+function assertHttpsUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`无效的下载地址: ${rawUrl}`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`拒绝非 HTTPS 下载地址: ${parsed.protocol}`);
+  }
+  return parsed;
+}
+
+function downloadRuntimeArchive(
+  url: string,
+  destFile: string,
+  expectedBytes: number,
+  onProgress: (downloadedBytes: number, totalBytes: number) => void,
+): Promise<void> {
+  assertHttpsUrl(url);
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    let redirects = 0;
+    let receivedBytes = 0;
+    let totalBytes = expectedBytes;
+    let fileStream: ReturnType<typeof createWriteStream> | null = null;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const resetIdleTimer = (req: ElectronNetRequest) => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        try {
+          req.abort();
+        } catch {
+          // Ignore abort error
+        }
+        finish(new Error('下载原生运行时超时（连接长时间无响应）'));
+      }, RUNTIME_DOWNLOAD_IDLE_TIMEOUT_MS);
+    };
+
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      if (idleTimer) clearTimeout(idleTimer);
+      if (err) {
+        if (fileStream) {
+          fileStream.destroy();
+        }
+        rmSync(destFile, { force: true });
+        rejectPromise(err);
+      } else {
+        resolvePromise();
+      }
+    };
+
+    const req = net.request({
+      url,
+      method: 'GET',
+      redirect: 'manual',
+    });
+    req.setHeader('User-Agent', 'BiliSkip');
+    resetIdleTimer(req);
+
+    req.on('redirect', (_statusCode, _method, redirectUrl) => {
+      redirects += 1;
+      if (redirects > RUNTIME_MAX_REDIRECTS) {
+        req.abort();
+        finish(new Error('下载重定向次数过多'));
+        return;
+      }
+      try {
+        assertHttpsUrl(redirectUrl);
+        resetIdleTimer(req);
+        req.followRedirect?.();
+      } catch (err) {
+        req.abort();
+        finish(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+
+    req.on('response', (res) => {
+      resetIdleTimer(req);
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        finish(new Error(`下载原生运行时失败（HTTP ${res.statusCode}）`));
+        return;
+      }
+
+      const headerLen = res.headers?.['content-length'];
+      const parsedLen = Number(Array.isArray(headerLen) ? headerLen[0] : headerLen);
+      if (Number.isFinite(parsedLen) && parsedLen > 0) {
+        totalBytes = parsedLen;
+      }
+
+      fileStream = createWriteStream(destFile);
+      fileStream.on('error', (err) => {
+        req.abort();
+        finish(err);
+      });
+
+      res.on('data', (chunk) => {
+        resetIdleTimer(req);
+        receivedBytes += chunk.length;
+        if (receivedBytes > MAX_NATIVE_RUNTIME_BYTES) {
+          req.abort();
+          finish(new Error('原生运行时体积超过安全上限'));
+          return;
+        }
+        fileStream?.write(chunk);
+        onProgress(receivedBytes, totalBytes);
+      });
+
+      res.on('end', () => {
+        if (!fileStream) {
+          finish(new Error('下载文件流未初始化'));
+          return;
+        }
+        fileStream.end(() => finish());
+      });
+
+      res.on('error', (err) => finish(err));
+    });
+
+    req.on('error', (err) => finish(err));
+    req.end();
+  });
+}
+
+async function installNativeRuntime(trigger: 'auto' | 'manual'): Promise<NativeRuntimeStatus> {
+  if (inFlightRuntimeInstall) return inFlightRuntimeInstall;
+
+  const pluginDir = getPluginDir();
+  const dataDir = getDataDir();
+  const resolved = resolveNativeRuntimeState({ pluginDir, dataDir });
+  if (resolved.source === 'bundled' || (resolved.source === 'downloaded' && !resolved.needsUpdate)) {
+    runtimeLastError = null;
+    const readyStatus = getNativeRuntimeStatus();
+    broadcastNativeRuntimeStatus(readyStatus);
+    return readyStatus;
+  }
+
+  if (!resolved.manifest || !resolved.targetEntry) {
+    const unsupportedStatus = getNativeRuntimeStatus();
+    broadcastNativeRuntimeStatus(unsupportedStatus);
+    return unsupportedStatus;
+  }
+
+  const manifest = resolved.manifest;
+  const entry = resolved.targetEntry;
+
+  inFlightRuntimeInstall = (async (): Promise<NativeRuntimeStatus> => {
+    const archivePath = join(
+      dataDir,
+      `.ort-node-download-${Date.now()}-${Math.random().toString(16).slice(2, 8)}.tar.gz`,
+    );
+    let lastEmitAt = 0;
+
+    try {
+      runtimeLastError = null;
+      runtimeActivePhase = 'downloading';
+      runtimeDownloadedBytes = 0;
+      runtimeTotalBytes = entry.size;
+      logMsg(
+        'info',
+        `开始${trigger === 'auto' ? '后台' : '手动'}下载原生 ONNX 运行时 (${resolved.target}, v${manifest.ortVersion}): ${entry.url}`,
+      );
+      broadcastNativeRuntimeStatus();
+
+      await downloadRuntimeArchive(entry.url, archivePath, entry.size, (downloaded, total) => {
+        runtimeDownloadedBytes = downloaded;
+        runtimeTotalBytes = total;
+        const now = Date.now();
+        if (now - lastEmitAt >= 250 || downloaded >= total) {
+          lastEmitAt = now;
+          broadcastNativeRuntimeStatus();
+        }
+      });
+
+      runtimeActivePhase = 'extracting';
+      broadcastNativeRuntimeStatus();
+
+      await installExtractedRuntime({
+        archivePath,
+        dataDir,
+        ortVersion: manifest.ortVersion,
+        target: resolved.target,
+        sha256: entry.sha256,
+      });
+
+      runtimeActivePhase = null;
+      runtimeLastError = null;
+      recycleWorkerIfIdle();
+      const finalStatus = getNativeRuntimeStatus();
+      logMsg(
+        'info',
+        `原生 ONNX 运行时安装完成 (${resolved.target}, v${manifest.ortVersion})，后续分析将自动切换为原生加速`,
+      );
+      broadcastNativeRuntimeStatus(finalStatus);
+      return finalStatus;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      runtimeActivePhase = null;
+      runtimeLastError = message;
+      logMsg('warn', `原生 ONNX 运行时安装失败 (${resolved.target}): ${message}`);
+      const errStatus = getNativeRuntimeStatus();
+      broadcastNativeRuntimeStatus(errStatus);
+      return errStatus;
+    } finally {
+      rmSync(archivePath, { force: true });
+      inFlightRuntimeInstall = null;
+    }
+  })();
+
+  return inFlightRuntimeInstall;
+}
+
+function removeNativeRuntime(): NativeRuntimeStatus {
+  if (inFlightRuntimeInstall) {
+    return getNativeRuntimeStatus();
+  }
+  const removed = removeDownloadedRuntime(getDataDir());
+  runtimeLastError = null;
+  if (removed) {
+    recycleWorkerIfIdle();
+    logMsg('info', '已移除下载的原生 ONNX 运行时，将回退至 WASM');
+  }
+  const status = getNativeRuntimeStatus();
+  broadcastNativeRuntimeStatus(status);
+  return status;
+}
+
+function maybeScheduleAutoNativeRuntimeDownload(): void {
+  if (autoDownloadScheduled) return;
+  autoDownloadScheduled = true;
+
+  if (!isOnnxModelEnabled() || !isAutoDownloadEnabled()) return;
+  const resolved = resolveNativeRuntimeState({
+    pluginDir: getPluginDir(),
+    dataDir: getDataDir(),
+  });
+  if (resolved.source === 'bundled') return;
+  if (resolved.source === 'downloaded' && !resolved.needsUpdate) return;
+  if (!resolved.canDownload) return;
+
+  setTimeout(() => {
+    if (!isOnnxModelEnabled() || !isAutoDownloadEnabled()) return;
+    void installNativeRuntime('auto');
+  }, 3000);
 }
 
 function getCacheFilePath(): string {
@@ -640,6 +974,9 @@ const apiMethods: Record<string, (event: ElectronIpcEvent, ...args: unknown[]) =
   getUsageStats: () => getUsageStats(),
   recordUsageEvent: (_event, usageEvent) => recordUsageEvent(usageEvent as UsageEvent),
   resetUsageStats: () => resetUsageStats(),
+  getNativeRuntimeStatus: () => getNativeRuntimeStatus(),
+  installNativeRuntime: () => installNativeRuntime('manual'),
+  removeNativeRuntime: () => removeNativeRuntime(),
   log: (_event, level, message) => {
     const lvl = level === 'error' || level === 'warn' ? level : 'info';
     logMsg(lvl, String(message ?? ''));
@@ -651,6 +988,7 @@ export function onBrowserWindowCreated(): void {
   ipcRegistered = true;
 
   attachBrowserViewPreloadSupport();
+  maybeScheduleAutoNativeRuntimeDownload();
   logMsg('info', `主进程 IPC 已注册 (pluginDir=${getPluginDir()})`);
   ipcMain.handle('BiliLoader.biliskip.api', async (event, method: string, ...args: unknown[]) => {
     const fn = apiMethods[method];

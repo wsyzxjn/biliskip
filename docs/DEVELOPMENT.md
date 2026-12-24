@@ -139,8 +139,8 @@ npm run install:bililoader
 仓库内置 `.github/workflows/release.yml`，推送 `v*` 标签或手动触发 `workflow_dispatch` 时会自动完成：
 
 1. 校验 `manifest.json`、`package.json`、`src/bililoader/manifest.json` 与 Git 标签版本一致；
-2. 执行 `npm ci`、`npm run typecheck`、`npm test` 与 `npm run build:store`，校验无 `.map` / `collector.*` 泄漏后打包 `biliskip-vX.Y.Z-chrome.zip`；
-3. 推送 `v*` 标签时自动创建/更新 GitHub Release 并附带 Chrome 扩展压缩包（含 `-` 后缀的预发布标签自动标记为 Prerelease 且跳过商店提交）；
+2. 执行 `npm ci`、`npm run typecheck`、`npm test`、`npm run build:store` 与 `build-bililoader.mjs --portable --pack-native-runtimes`，校验体积（BiliLoader ZIP < 50 MiB）、无符号链接且无开发产物泄漏，同时打包 `biliskip-vX.Y.Z-bililoader.zip`、`biliskip-vX.Y.Z-chrome.zip` 与 5 平台 `biliskip-ort-node-<platform>-<arch>.tar.gz`；
+3. 推送 `v*` 标签时自动创建/更新 GitHub Release：先上传 `biliskip-vX.Y.Z-bililoader.zip` 保证其位于附件首位（供 BiliLoader UI 输入 `wsyzxjn/biliskip` 直接命中安装与更新），再附加 Chrome ZIP 与原生运行时包（含 `-` 后缀的预发布标签自动标记为 Prerelease 且跳过商店提交）；
 4. 稳定版 `v*` 标签（或手动触发勾选 `publish_cws`）通过 Chrome Web Store API v2 自动上传并提交审核（未配置商店凭据时仅在标签构建中提示并跳过，不影响 GitHub Release）。
 
 ### 首次启用 Chrome Web Store 自动发布步骤

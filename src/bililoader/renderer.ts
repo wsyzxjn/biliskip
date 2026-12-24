@@ -24,6 +24,7 @@ import {
   BILILOADER_DEFAULT_CONFIG,
   type BiliLoaderPluginConfig,
   type BiliSkipBridge,
+  type NativeRuntimeStatus,
 } from './types.ts';
 
 interface BiliPlayerManifest {
@@ -58,17 +59,27 @@ interface BiliLoaderSettingsView {
   createSettingsItem(options: { name: string; className: string; children: unknown[] }): void;
 }
 
+interface BiliComponentInstance {
+  renderVNode(): unknown;
+}
+
 interface BiliComponentsApi {
   Checkbox: new (opts: Record<string, unknown>) => unknown;
   Select: new (opts: Record<string, unknown>) => unknown;
-  Button: new (opts: Record<string, unknown>) => unknown;
-  FlexRow: new (opts: Record<string, unknown>) => unknown;
+  Button: new (opts: Record<string, unknown>) => BiliComponentInstance;
+  FlexRow: new (opts: Record<string, unknown>) => BiliComponentInstance;
   Margin: Record<string, string>;
   Toast: { show(opts: { content: string }): void };
 }
 
 interface VueGlobal {
-  h(tag: string, props?: Record<string, unknown> | null, children?: unknown): unknown;
+  h(
+    tag: string | Record<string, unknown>,
+    props?: Record<string, unknown> | null,
+    children?: unknown,
+  ): unknown;
+  reactive?<T extends object>(target: T): T;
+  onUnmounted?(fn: () => void): void;
 }
 
 declare global {
@@ -86,6 +97,7 @@ export const configDefaults: BiliLoaderPluginConfig = { ...BILILOADER_DEFAULT_CO
 const STYLE_LINK_ID = 'biliskip-player-styles';
 const PANEL_STYLE_LINK_ID = 'biliskip-panel-styles';
 const STATS_TEXT_ID = 'biliskip-usage-stats-text';
+const RUNTIME_TEXT_ID = 'biliskip-native-runtime-text';
 const POLL_INTERVAL_MS = 800;
 
 let configManager: BiliLoaderConfigManager | null = null;
@@ -661,6 +673,39 @@ export const onPageUnloaded = (): void => {
   }
 };
 
+function formatMegabytes(bytes: number | undefined): string {
+  if (!bytes || !Number.isFinite(bytes)) return '';
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatNativeRuntimeStatus(status: NativeRuntimeStatus | null): string {
+  if (!status) return '加速引擎：检测中...';
+  if (status.phase === 'downloading') {
+    const total = status.totalBytes || status.downloadSize || 0;
+    const received = status.downloadedBytes || 0;
+    const percent = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0;
+    return total > 0
+      ? `加速引擎：正在下载原生加速包 ${percent}% (${formatMegabytes(received)} / ${formatMegabytes(total)})`
+      : '加速引擎：正在下载原生加速包...';
+  }
+  if (status.phase === 'extracting') {
+    return '加速引擎：正在校验并解压原生加速包...';
+  }
+  if (status.phase === 'ready') {
+    const verTag = status.installedVersion ? ` v${status.installedVersion}` : '';
+    const sourceTag = status.source === 'bundled' ? '已内置' : '已安装';
+    return `加速引擎：原生 ONNX${verTag}（${sourceTag}，${status.target}）`;
+  }
+  if (status.phase === 'error') {
+    return `加速引擎：WASM 兜底（原生包下载失败：${status.error ?? '网络异常'}）`;
+  }
+  if (status.phase === 'unsupported') {
+    return `加速引擎：WASM 兜底（${status.target} 暂未提供预编译原生包）`;
+  }
+  const sizeHint = status.downloadSize ? `，约 ${formatMegabytes(status.downloadSize)}` : '';
+  return `加速引擎：WASM 兜底（可安装原生 ONNX 加速${sizeHint}）`;
+}
+
 export const onSettingsPageLoaded = async (view: BiliLoaderSettingsView): Promise<void> => {
   const components = window.BiliComponents;
   if (!components || !configManager) return;
@@ -674,6 +719,109 @@ export const onSettingsPageLoaded = async (view: BiliLoaderSettingsView): Promis
   } catch {
     // Keep default stats
   }
+
+  let initialRuntimeStatus: NativeRuntimeStatus | null = null;
+  try {
+    initialRuntimeStatus = (await window.__biliskip__?.getNativeRuntimeStatus()) ?? null;
+  } catch {
+    // Keep null status
+  }
+
+  const RuntimeStatusRow = {
+    setup() {
+      const reactiveState = Vue.reactive
+        ? Vue.reactive({ status: initialRuntimeStatus, busy: false })
+        : { status: initialRuntimeStatus, busy: false };
+
+      const updateDomFallback = (status: NativeRuntimeStatus | null) => {
+        const el = document.getElementById(RUNTIME_TEXT_ID);
+        if (el) el.textContent = formatNativeRuntimeStatus(status);
+      };
+
+      const unsubscribe = window.__biliskip__?.onNativeRuntimeStatusChanged?.((nextStatus) => {
+        reactiveState.status = nextStatus;
+        if (nextStatus.phase !== 'downloading' && nextStatus.phase !== 'extracting') {
+          reactiveState.busy = false;
+        }
+        updateDomFallback(nextStatus);
+      });
+
+      Vue.onUnmounted?.(() => {
+        unsubscribe?.();
+      });
+
+      return () => {
+        const currentStatus = reactiveState.status;
+        const isWorking =
+          reactiveState.busy ||
+          currentStatus?.phase === 'downloading' ||
+          currentStatus?.phase === 'extracting';
+
+        const rowChildren: unknown[] = [
+          Vue.h(
+            'p',
+            {
+              id: RUNTIME_TEXT_ID,
+              class: 'b_text text2 fs_4',
+              style: 'margin: 0 12px 0 0;',
+            },
+            formatNativeRuntimeStatus(currentStatus),
+          ),
+        ];
+
+        if (currentStatus?.source === 'downloaded' && currentStatus.phase === 'ready') {
+          rowChildren.push(
+            new Button({
+              text: '移除原生包',
+              disabled: isWorking,
+              onClick: async () => {
+                reactiveState.busy = true;
+                try {
+                  const next = await window.__biliskip__?.removeNativeRuntime();
+                  if (next) reactiveState.status = next;
+                  Toast.show({ content: '已移除原生加速包，将回退至 WASM' });
+                } finally {
+                  reactiveState.busy = false;
+                  updateDomFallback(reactiveState.status);
+                }
+              },
+            }),
+          );
+        } else if (currentStatus?.canDownload && currentStatus.source !== 'bundled') {
+          rowChildren.push(
+            new Button({
+              text: isWorking
+                ? '安装中...'
+                : currentStatus.phase === 'error'
+                  ? '重试安装原生加速'
+                  : '立即安装原生加速',
+              disabled: isWorking,
+              onClick: async () => {
+                reactiveState.busy = true;
+                try {
+                  const next = await window.__biliskip__?.installNativeRuntime();
+                  if (next) reactiveState.status = next;
+                  if (next?.phase === 'ready') {
+                    Toast.show({ content: '原生 ONNX 加速引擎已安装，下个视频即刻生效' });
+                  } else if (next?.phase === 'error') {
+                    Toast.show({ content: `安装失败：${next.error ?? '网络异常'}` });
+                  }
+                } finally {
+                  reactiveState.busy = false;
+                  updateDomFallback(reactiveState.status);
+                }
+              },
+            }),
+          );
+        }
+
+        return new FlexRow({
+          children: rowChildren,
+          margin: { marginTop: Margin.XS },
+        }).renderVNode();
+      };
+    },
+  };
 
   const currentMode = thresholdToMode(Number(cfg.get('minConfidence') ?? 0.75));
 
@@ -709,6 +857,27 @@ export const onSettingsPageLoaded = async (view: BiliLoaderSettingsView): Promis
         onChange: (value: boolean) => cfg.set('enableOnnxModel', value),
         margin: { marginTop: Margin.MD },
       }),
+      new Checkbox({
+        label: '自动在后台下载本机原生加速引擎（ONNX Runtime，首次约 10–17 MB）',
+        defaultValue: Boolean(cfg.get('autoDownloadNativeRuntime') ?? true),
+        onChange: async (value: boolean) => {
+          await cfg.set('autoDownloadNativeRuntime', value);
+          if (value && Boolean(cfg.get('enableOnnxModel') ?? true)) {
+            const currentStatus = await window.__biliskip__?.getNativeRuntimeStatus();
+            if (
+              currentStatus &&
+              currentStatus.canDownload &&
+              currentStatus.phase !== 'ready' &&
+              currentStatus.phase !== 'downloading' &&
+              currentStatus.phase !== 'extracting'
+            ) {
+              void window.__biliskip__?.installNativeRuntime();
+            }
+          }
+        },
+        margin: { marginTop: Margin.XS },
+      }),
+      Vue.h(RuntimeStatusRow),
       new Checkbox({
         label: '启用弹幕空降坐标融合',
         defaultValue: Boolean(cfg.get('enableDanmakuFusion')),

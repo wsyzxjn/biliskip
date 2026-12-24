@@ -5,6 +5,7 @@ import {
   type BiliLoaderPluginConfig,
   type BiliSkipBridge,
   type FetchSignalsRequest,
+  type NativeRuntimeStatus,
 } from './types.ts';
 
 interface ContextBridgeLike {
@@ -23,6 +24,7 @@ declare const BiliLoader: unknown;
 declare const require: ((id: string) => unknown) | undefined;
 
 const CHANNEL = 'BiliLoader.biliskip.api';
+const RUNTIME_STATUS_CHANNEL = 'BiliLoader.biliskip.runtimeStatus';
 const isStandalonePreload = typeof BiliLoader === 'undefined';
 
 function resolveElectronBridge(): {
@@ -79,6 +81,18 @@ function initPreload(): void {
       >,
     resetUsageStats: () =>
       ipcApi.invoke(CHANNEL, 'resetUsageStats') as ReturnType<BiliSkipBridge['resetUsageStats']>,
+    getNativeRuntimeStatus: () =>
+      ipcApi.invoke(CHANNEL, 'getNativeRuntimeStatus') as ReturnType<
+        BiliSkipBridge['getNativeRuntimeStatus']
+      >,
+    installNativeRuntime: () =>
+      ipcApi.invoke(CHANNEL, 'installNativeRuntime') as ReturnType<
+        BiliSkipBridge['installNativeRuntime']
+      >,
+    removeNativeRuntime: () =>
+      ipcApi.invoke(CHANNEL, 'removeNativeRuntime') as ReturnType<
+        BiliSkipBridge['removeNativeRuntime']
+      >,
     log: (level: 'info' | 'warn' | 'error', message: string) => {
       void ipcApi.invoke(CHANNEL, 'log', level, message).catch(() => {});
     },
@@ -90,6 +104,15 @@ function initPreload(): void {
       };
       ipcApi.on('BiliLoader.configChanged', handler);
       return () => ipcApi.removeListener('BiliLoader.configChanged', handler);
+    },
+    onNativeRuntimeStatusChanged: (listener: (status: NativeRuntimeStatus) => void) => {
+      const handler = (_event: unknown, status: unknown) => {
+        if (status && typeof status === 'object') {
+          listener(status as NativeRuntimeStatus);
+        }
+      };
+      ipcApi.on(RUNTIME_STATUS_CHANNEL, handler);
+      return () => ipcApi.removeListener(RUNTIME_STATUS_CHANNEL, handler);
     },
   };
 

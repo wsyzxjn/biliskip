@@ -11,6 +11,7 @@ export const BILILOADER_PLUGIN_ID = 'biliskip';
 
 export interface BiliLoaderPluginConfig extends DetectorConfig {
   showInspectorPill: boolean;
+  autoDownloadNativeRuntime: boolean;
 }
 
 export const BILILOADER_DEFAULT_CONFIG: BiliLoaderPluginConfig = {
@@ -25,7 +26,31 @@ export const BILILOADER_DEFAULT_CONFIG: BiliLoaderPluginConfig = {
   showProgressMarkers: true,
   showSkipToast: true,
   showInspectorPill: true,
+  autoDownloadNativeRuntime: true,
 };
+
+export type NativeRuntimeSource = 'bundled' | 'downloaded' | 'none';
+export type NativeRuntimePhase =
+  | 'ready'
+  | 'idle'
+  | 'downloading'
+  | 'extracting'
+  | 'error'
+  | 'unsupported';
+
+export interface NativeRuntimeStatus {
+  target: string;
+  phase: NativeRuntimePhase;
+  source: NativeRuntimeSource;
+  ortVersion?: string;
+  installedVersion?: string;
+  downloadSize?: number;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  autoDownloadEnabled: boolean;
+  canDownload: boolean;
+  error?: string;
+}
 
 export type FetchSignalsRequest = VideoSignalsRequest;
 export type FetchSignalsResponse = VideoSignalsResponse;
@@ -50,6 +75,10 @@ export interface BiliSkipBridge {
   getUsageStats(): Promise<UsageStats>;
   recordUsageEvent(event: UsageEvent): Promise<UsageStats>;
   resetUsageStats(): Promise<UsageStats>;
+  getNativeRuntimeStatus(): Promise<NativeRuntimeStatus>;
+  installNativeRuntime(): Promise<NativeRuntimeStatus>;
+  removeNativeRuntime(): Promise<NativeRuntimeStatus>;
   log(level: 'info' | 'warn' | 'error', message: string): void;
   onConfigChanged(listener: (config: Partial<BiliLoaderPluginConfig>) => void): () => void;
+  onNativeRuntimeStatusChanged?(listener: (status: NativeRuntimeStatus) => void): () => void;
 }

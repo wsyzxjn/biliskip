@@ -41,14 +41,24 @@
 
 ### BiliLoader（B 站 PC 客户端插件）
 
-如果你使用 [BiliLoader](https://github.com/JoinChang/BiliLoader) 注入版哔哩哔哩桌面客户端，可从源码一键构建并安装插件：
+如果你使用 [BiliLoader](https://github.com/JoinChang/BiliLoader) 注入版哔哩哔哩桌面客户端，推荐使用插件管理 UI 直接安装：
+
+#### 方式一：BiliLoader 插件管理 UI 一键安装（推荐）
+
+1. 打开 B 站 PC 客户端，进入 **设置 → 插件 → 安装插件**。
+2. 在「远端链接 / GitHub 仓库」输入框填入 `wsyzxjn/biliskip` 并点击 **安装**，重启客户端即可生效（后续可直接在插件页一键检查并更新）。
+3. 首次启动会在后台自动拉取匹配当前系统的原生 ONNX Runtime 加速引擎（约 10–17 MB，SHA-256 校验，存放在插件数据目录，更新插件不会重复下载；下载期间先用 WASM 兜底，也可在 **设置 → BiliLoader → B站跳恰饭** 中开关或管理）。
+
+> 如直连 GitHub 触发 30 秒下载超时，可手动前往 [Releases 最新版本](https://github.com/wsyzxjn/biliskip/releases/latest) 下载 `biliskip-vX.Y.Z-bililoader.zip`，在「安装插件 → 选择本地 ZIP 文件」中导入即可。
+
+#### 方式二：源码本地构建安装
 
 ```bash
 npm install
 npm run install:bililoader
 ```
 
-插件会自动安装到 BiliLoader 数据目录的 `plugins/biliskip/`（macOS/Linux 为 `~/.config/BiliLoader/plugins/biliskip`，Windows 为 `%APPDATA%\BiliLoader\plugins\biliskip`），重启客户端即可生效。
+源码构建会直接内置本机原生 `onnxruntime-node` 并安装到 BiliLoader 数据目录的 `plugins/biliskip/`（macOS/Linux 为 `~/.config/BiliLoader/plugins/biliskip`，Windows 为 `%APPDATA%\BiliLoader\plugins\biliskip`），重启客户端即可生效。
 
 > 提示：打开 B 站视频页并保持登录态（用于读取 B 站自带的 AI 字幕），插件会自动开始识别。
 

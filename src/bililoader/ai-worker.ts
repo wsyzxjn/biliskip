@@ -15,6 +15,7 @@ import type { AnalyzePayload, DetectionResult } from '../types/index.ts';
 
 interface WorkerInitData {
   pluginDir: string;
+  dataDir?: string;
 }
 
 type WorkerMessage =
@@ -39,7 +40,7 @@ interface WorkerResponse {
   error?: string;
 }
 
-const { pluginDir } = (workerData ?? {}) as WorkerInitData;
+const { pluginDir, dataDir } = (workerData ?? {}) as WorkerInitData;
 const onnxEngine = createLocalOnnxAdapter();
 const nodeRequire = createRequire(import.meta.url);
 let initAttempted = false;
@@ -47,7 +48,11 @@ let initPromise: Promise<boolean> | null = null;
 let initError: string | null = null;
 
 function loadNativeOrtRuntime(): OrtRuntimeLike | null {
-  const candidates = [join(pluginDir, 'ort-node'), 'onnxruntime-node'];
+  const candidates = [
+    join(pluginDir, 'ort-node'),
+    ...(dataDir ? [join(dataDir, 'ort-node')] : []),
+    'onnxruntime-node',
+  ];
   for (const candidate of candidates) {
     if (candidate !== 'onnxruntime-node' && !existsSync(join(candidate, 'dist', 'index.js'))) {
       continue;
