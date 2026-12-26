@@ -35,7 +35,7 @@ interface RendererContext {
     set<K extends keyof BiliLoaderPluginConfig>(
       key: K,
       value: BiliLoaderPluginConfig[K],
-    ): Promise<boolean>;
+    ): Promise<void>;
     onChange(listener: (key: keyof BiliLoaderPluginConfig, value: unknown) => void): () => void;
   };
   ipc: {
@@ -203,10 +203,10 @@ class DesktopPlayerApp {
         void this.checkAndAnalyze(true);
       },
       onToggleAutoSkip: (next) => {
-        void ctx.config.set('autoSkip', next);
+        void ctx.config.set('autoSkip', next).catch(this.onConfigSaveFailed);
       },
       onSelectMode: (mode) => {
-        void ctx.config.set('minConfidence', modeToThreshold(mode));
+        void ctx.config.set('minConfidence', modeToThreshold(mode)).catch(this.onConfigSaveFailed);
       },
     });
   }
@@ -261,6 +261,12 @@ class DesktopPlayerApp {
     }
     this.overlay.clear();
     this.inspector.clear();
+  };
+
+  private onConfigSaveFailed = (error: unknown): void => {
+    if (this.disposed) return;
+    console.warn('[BiliSkip] 保存设置失败', error);
+    this.overlay.showStatusBadge('跳恰饭设置保存失败，请检查配置文件的写入权限', 3500);
   };
 
   private onConfigUpdated(prev: BiliLoaderPluginConfig, next: BiliLoaderPluginConfig): void {

@@ -57,6 +57,11 @@ function loadMain(t: TestContext) {
 
   const methods = new Map();
   const settings = new EventEmitter();
+  const values = { ...defaults };
+  function set<K extends keyof typeof defaults>(key: K, value: (typeof defaults)[K]) {
+    values[key] = value;
+    settings.emit('change', key, value);
+  }
   const cleanup: Array<() => void> = [];
   t.after(() => {
     for (const dispose of cleanup) dispose();
@@ -66,7 +71,7 @@ function loadMain(t: TestContext) {
   module.exports.onActivate({
     pluginId: manifest.id,
     config: {
-      get: (key) => defaults[key],
+      get: (key) => values[key],
       onChange: (listener) => {
         settings.on('change', listener);
         return () => settings.off('change', listener);
@@ -80,10 +85,10 @@ function loadMain(t: TestContext) {
     },
     onDispose: (fn) => cleanup.push(fn),
   });
-  return { app, main: module.exports, methods, settings, plugin, data };
+  return { app, main: module.exports, methods, set, plugin, data };
 }
 
-test('beta.3 loads shared defaults and plugin-scoped IPC before the first window', (t) => {
+test('BiliLoader loads shared defaults and plugin-scoped IPC before the first window', (t) => {
   assert.equal(manifest.defaults, './defaults.json');
   assert.deepEqual(defaults, {
     ...DEFAULT_CONFIG,
@@ -91,22 +96,30 @@ test('beta.3 loads shared defaults and plugin-scoped IPC before the first window
     showInspectorPill: true,
     autoDownloadNativeRuntime: true,
   });
-  const { methods, settings, plugin, data } = loadMain(t);
+  const { methods, plugin, data } = loadMain(t);
   methods.get('recordUsageEvent')({ kind: 'segment_skipped', seconds: 20 });
   assert.equal(methods.get('getUsageStats')().secondsSaved, 20);
   assert.equal(JSON.parse(readFileSync(join(data, 'usage-stats.json'), 'utf8')).segmentsSkipped, 1);
   assert.equal(existsSync(join(plugin, 'data')), false);
+});
 
+test('per-field configuration changes preserve unrelated runtime settings', (t) => {
+  const { methods, set } = loadMain(t);
   const status = methods.get('getNativeRuntimeStatus');
   assert.equal(status().phase, 'scheduled');
-  settings.emit('change', { ...defaults, enableOnnxModel: false });
+  set('autoSkip', false);
+  assert.equal(status().phase, 'scheduled');
+  assert.equal(status().autoDownloadEnabled, true);
+  set('enableOnnxModel', false);
   assert.equal(status().phase, 'idle');
-  settings.emit('change', { ...defaults, autoDownloadNativeRuntime: false });
+  assert.equal(status().autoDownloadEnabled, true);
+  set('autoDownloadNativeRuntime', false);
+  set('enableOnnxModel', true);
   assert.equal(status().autoDownloadEnabled, false);
   assert.equal(status().phase, 'idle');
 });
 
-test('only single-window player views reuse the beta.3 loader preload, exactly once', (t) => {
+test('only single-window player views reuse the loader preload, exactly once', (t) => {
   const { app, main } = loadMain(t);
   const session = {};
   const loader = join('BiliLoader', 'packages', 'core', 'src', 'hooks', 'preload.js');
@@ -180,7 +193,7 @@ test('players cancel only their own job on navigation or window close and releas
       assets: { url: (file) => `bililoader://plugin/${id}/${file}` },
       config: {
         get: (key) => config[key],
-        set: async () => true,
+        set: async () => {},
         onChange: (listener) => {
           settings.on('change', listener);
           return () => settings.off('change', listener);

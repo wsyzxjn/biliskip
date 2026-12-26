@@ -96,7 +96,7 @@ interface MainContext {
   pluginId: string;
   config: {
     get<K extends keyof BiliLoaderPluginConfig>(key: K): BiliLoaderPluginConfig[K];
-    onChange(listener: (settings: BiliLoaderPluginConfig) => void): () => void;
+    onChange(listener: () => void): () => void;
   };
   ipc: {
     handle<M extends keyof PluginMethods>(method: M, handler: PluginMethods[M]): void;
@@ -829,9 +829,10 @@ export function onActivate(ctx: MainContext): void {
       void installNativeRuntime('auto');
     }, 3000);
   }
-  config.onChange((settings) => {
-    autoDownloadEnabled = settings.autoDownloadNativeRuntime;
-    const enabled = autoDownloadEnabled && settings.enableOnnxModel;
+  config.onChange(() => {
+    // Read both switches from the saved configuration, including multi-field updates.
+    autoDownloadEnabled = config.get('autoDownloadNativeRuntime');
+    const enabled = autoDownloadEnabled && config.get('enableOnnxModel');
     if (enabled === shouldDownload) return;
     shouldDownload = enabled;
     clearTimeout(autoDownloadTimer);
