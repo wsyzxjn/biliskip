@@ -24,15 +24,14 @@ import {
   removeDownloadedRuntime,
   resolveNativeRuntimeState,
 } from './native-runtime.ts';
-import {
-  BILILOADER_DEFAULT_CONFIG,
-  BILILOADER_PLUGIN_ID,
-  type AnalyzeVideoRequest,
-  type AnalyzeVideoResponse,
-  type BiliLoaderPluginConfig,
-  type FetchSignalsRequest,
-  type FetchSignalsResponse,
-  type NativeRuntimeStatus,
+import type {
+  AnalyzeVideoRequest,
+  AnalyzeVideoResponse,
+  BiliLoaderPluginConfig,
+  FetchSignalsRequest,
+  FetchSignalsResponse,
+  NativeRuntimeStatus,
+  PluginMethods,
 } from './types.ts';
 
 interface ElectronCookie {
@@ -62,30 +61,19 @@ interface ElectronNetRequest {
 }
 
 interface ElectronWebContents {
-  id?: number;
-  getType?: () => string;
+  session: { registerPreloadScript?: unknown };
+  getType(): string;
   _getPreloadPaths?: () => string[];
-  send?: (channel: string, ...args: unknown[]) => void;
-  once?: (event: 'destroyed', listener: () => void) => void;
-}
-
-interface ElectronIpcEvent {
-  sender?: ElectronWebContents;
+  on(
+    event: 'did-start-navigation',
+    listener: (event: unknown, url: string, inPlace: boolean, mainFrame: boolean) => void,
+  ): void;
 }
 
 interface ElectronModule {
   app: {
-    on(event: 'before-quit', listener: () => void): void;
-    on(
-      event: 'web-contents-created',
-      listener: (event: unknown, webContents: ElectronWebContents) => void,
-    ): void;
-  };
-  ipcMain: {
-    handle(
-      channel: string,
-      listener: (event: ElectronIpcEvent, method: string, ...args: unknown[]) => Promise<unknown>,
-    ): void;
+    on(event: 'web-contents-created', listener: typeof onWebContentsCreated): void;
+    removeListener(event: 'web-contents-created', listener: typeof onWebContentsCreated): void;
   };
   net: {
     request(options: {
@@ -102,31 +90,21 @@ interface ElectronModule {
       };
     };
   };
-  webContents?: {
-    getAllWebContents(): ElectronWebContents[];
-  };
 }
 
-interface BiliLoaderGlobal {
-  api?: {
-    readConfig?: (pluginId: string) => Record<string, unknown> | undefined;
-    writeConfig?: (pluginId: string, config: Record<string, unknown>) => boolean;
+interface MainContext {
+  pluginId: string;
+  config: {
+    get<K extends keyof BiliLoaderPluginConfig>(key: K): BiliLoaderPluginConfig[K];
+    onChange(listener: (settings: BiliLoaderPluginConfig) => void): () => void;
   };
-  plugins?: Record<
-    string,
-    {
-      path?: {
-        plugin?: string;
-        data?: string;
-        injects?: {
-          renderer?: string;
-        };
-      };
-    }
-  >;
+  ipc: {
+    handle<M extends keyof PluginMethods>(method: M, handler: PluginMethods[M]): void;
+  };
+  onDispose(cleanup: () => void): void;
 }
 
-interface BiliAppGlobal {
+interface BiliApp {
   storeService?: {
     getAuthCookies?: () => Array<{ name?: string; value?: string }> | undefined;
   };
@@ -135,7 +113,10 @@ interface BiliAppGlobal {
 declare const require: (id: string) => unknown;
 
 const electron = require('electron') as ElectronModule;
-const { app, ipcMain, net, session, webContents } = electron;
+const { app, net, session } = electron;
+const pluginDir = resolve(__dirname, '..');
+let dataDir: string;
+let storeService: BiliApp['storeService'];
 
 interface LoggerLike {
   info(...args: unknown[]): void;
@@ -169,16 +150,13 @@ const USER_AGENT =
 const REQUEST_TIMEOUT_MS = 15000;
 const RUNTIME_DOWNLOAD_IDLE_TIMEOUT_MS = 45000;
 const RUNTIME_MAX_REDIRECTS = 5;
-const RUNTIME_STATUS_CHANNEL = 'BiliLoader.biliskip.runtimeStatus';
 
 let worker: Worker | null = null;
 let nextReqId = 1;
-let ipcRegistered = false;
-let quitHookRegistered = false;
-let viewHookRegistered = false;
 let cacheLoaded = false;
 let workerNeedsRestart = false;
-let autoDownloadScheduled = false;
+let autoDownloadEnabled = false;
+let autoDownloadTimer: ReturnType<typeof setTimeout> | undefined;
 let runtimeActivePhase: 'downloading' | 'extracting' | null = null;
 let runtimeDownloadedBytes = 0;
 let runtimeTotalBytes = 0;
@@ -197,20 +175,9 @@ const pendingWorkerRequests = new Map<
 >();
 const resultCache = new AnalysisResultCache();
 const inFlightAnalyses = new Map<string, Promise<AnalyzeVideoResponse>>();
-const watchedDestroyOwners = new Set<string>();
 
-function getPluginDir(): string {
-  const loader = (globalThis as unknown as { BiliLoader?: BiliLoaderGlobal }).BiliLoader;
-  return loader?.plugins?.[BILILOADER_PLUGIN_ID]?.path?.plugin ?? resolve(__dirname, '..');
-}
-
-function getDataDir(): string {
-  const loader = (globalThis as unknown as { BiliLoader?: BiliLoaderGlobal }).BiliLoader;
-  const dir = loader?.plugins?.[BILILOADER_PLUGIN_ID]?.path?.data ?? join(getPluginDir(), 'data');
-  if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true });
-  }
-  return dir;
+export function onBiliAppReady(biliApp: BiliApp): void {
+  storeService = biliApp.storeService;
 }
 
 async function inspectAuthCookies(url: string): Promise<{
@@ -236,8 +203,7 @@ async function inspectAuthCookies(url: string): Promise<{
 
   let addedFromStore = false;
   try {
-    const biliApp = (globalThis as unknown as { biliApp?: BiliAppGlobal }).biliApp;
-    const authCookies = biliApp?.storeService?.getAuthCookies?.() ?? [];
+    const authCookies = storeService?.getAuthCookies?.() ?? [];
     for (const cookie of authCookies) {
       if (cookie?.name && cookie?.value && !cookieMap.has(cookie.name)) {
         cookieMap.set(cookie.name, cookie.value);
@@ -343,8 +309,6 @@ async function fetchSignals(req: FetchSignalsRequest): Promise<FetchSignalsRespo
 function getInferenceWorker(): Worker {
   if (worker) return worker;
 
-  const pluginDir = getPluginDir();
-  const dataDir = getDataDir();
   const workerPath = join(__dirname, 'worker.mjs');
   worker = new Worker(workerPath, {
     workerData: { pluginDir, dataDir },
@@ -398,16 +362,6 @@ function getInferenceWorker(): Worker {
     }
   });
 
-  if (!quitHookRegistered) {
-    quitHookRegistered = true;
-    app.on('before-quit', () => {
-      if (worker) {
-        void worker.terminate();
-        worker = null;
-      }
-    });
-  }
-
   return worker;
 }
 
@@ -426,41 +380,17 @@ function recycleWorkerIfIdle(): void {
   void currentWorker.terminate();
 }
 
-function isAutoDownloadEnabled(): boolean {
-  const saved = readPluginConfig();
-  if (typeof saved.autoDownloadNativeRuntime === 'boolean') {
-    return saved.autoDownloadNativeRuntime;
-  }
-  return BILILOADER_DEFAULT_CONFIG.autoDownloadNativeRuntime;
-}
-
-function isOnnxModelEnabled(): boolean {
-  const saved = readPluginConfig();
-  if (typeof saved.enableOnnxModel === 'boolean') {
-    return saved.enableOnnxModel;
-  }
-  return BILILOADER_DEFAULT_CONFIG.enableOnnxModel;
-}
-
 function getNativeRuntimeStatus(): NativeRuntimeStatus {
-  const resolved = resolveNativeRuntimeState({
-    pluginDir: getPluginDir(),
-    dataDir: getDataDir(),
-  });
-  return buildNativeRuntimeStatus(resolved, {
-    autoDownloadEnabled: isAutoDownloadEnabled(),
+  const resolved = resolveNativeRuntimeState({ pluginDir, dataDir });
+  const status = buildNativeRuntimeStatus(resolved, {
+    autoDownloadEnabled,
     activePhase: runtimeActivePhase,
     downloadedBytes: runtimeActivePhase ? runtimeDownloadedBytes : undefined,
     totalBytes: runtimeActivePhase ? runtimeTotalBytes : undefined,
     lastError: runtimeLastError,
   });
-}
-
-function broadcastNativeRuntimeStatus(status?: NativeRuntimeStatus): void {
-  const payload = status ?? getNativeRuntimeStatus();
-  for (const wc of webContents?.getAllWebContents() ?? []) {
-    wc.send?.(RUNTIME_STATUS_CHANNEL, payload);
-  }
+  if (autoDownloadTimer && status.phase === 'idle') status.phase = 'scheduled';
+  return status;
 }
 
 function assertHttpsUrl(rawUrl: string): URL {
@@ -593,21 +523,13 @@ function downloadRuntimeArchive(
 async function installNativeRuntime(trigger: 'auto' | 'manual'): Promise<NativeRuntimeStatus> {
   if (inFlightRuntimeInstall) return inFlightRuntimeInstall;
 
-  const pluginDir = getPluginDir();
-  const dataDir = getDataDir();
   const resolved = resolveNativeRuntimeState({ pluginDir, dataDir });
   if (resolved.source === 'bundled' || (resolved.source === 'downloaded' && !resolved.needsUpdate)) {
     runtimeLastError = null;
-    const readyStatus = getNativeRuntimeStatus();
-    broadcastNativeRuntimeStatus(readyStatus);
-    return readyStatus;
+    return getNativeRuntimeStatus();
   }
 
-  if (!resolved.manifest || !resolved.targetEntry) {
-    const unsupportedStatus = getNativeRuntimeStatus();
-    broadcastNativeRuntimeStatus(unsupportedStatus);
-    return unsupportedStatus;
-  }
+  if (!resolved.manifest || !resolved.targetEntry) return getNativeRuntimeStatus();
 
   const manifest = resolved.manifest;
   const entry = resolved.targetEntry;
@@ -617,7 +539,6 @@ async function installNativeRuntime(trigger: 'auto' | 'manual'): Promise<NativeR
       dataDir,
       `.ort-node-download-${Date.now()}-${Math.random().toString(16).slice(2, 8)}.tar.gz`,
     );
-    let lastEmitAt = 0;
 
     try {
       runtimeLastError = null;
@@ -628,20 +549,13 @@ async function installNativeRuntime(trigger: 'auto' | 'manual'): Promise<NativeR
         'info',
         `开始${trigger === 'auto' ? '后台' : '手动'}下载原生 ONNX 运行时 (${resolved.target}, v${manifest.ortVersion}): ${entry.url}`,
       );
-      broadcastNativeRuntimeStatus();
 
       await downloadRuntimeArchive(entry.url, archivePath, entry.size, (downloaded, total) => {
         runtimeDownloadedBytes = downloaded;
         runtimeTotalBytes = total;
-        const now = Date.now();
-        if (now - lastEmitAt >= 250 || downloaded >= total) {
-          lastEmitAt = now;
-          broadcastNativeRuntimeStatus();
-        }
       });
 
       runtimeActivePhase = 'extracting';
-      broadcastNativeRuntimeStatus();
 
       await installExtractedRuntime({
         archivePath,
@@ -654,21 +568,17 @@ async function installNativeRuntime(trigger: 'auto' | 'manual'): Promise<NativeR
       runtimeActivePhase = null;
       runtimeLastError = null;
       recycleWorkerIfIdle();
-      const finalStatus = getNativeRuntimeStatus();
       logMsg(
         'info',
         `原生 ONNX 运行时安装完成 (${resolved.target}, v${manifest.ortVersion})，后续分析将自动切换为原生加速`,
       );
-      broadcastNativeRuntimeStatus(finalStatus);
-      return finalStatus;
+      return getNativeRuntimeStatus();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       runtimeActivePhase = null;
       runtimeLastError = message;
       logMsg('warn', `原生 ONNX 运行时安装失败 (${resolved.target}): ${message}`);
-      const errStatus = getNativeRuntimeStatus();
-      broadcastNativeRuntimeStatus(errStatus);
-      return errStatus;
+      return getNativeRuntimeStatus();
     } finally {
       rmSync(archivePath, { force: true });
       inFlightRuntimeInstall = null;
@@ -682,38 +592,17 @@ function removeNativeRuntime(): NativeRuntimeStatus {
   if (inFlightRuntimeInstall) {
     return getNativeRuntimeStatus();
   }
-  const removed = removeDownloadedRuntime(getDataDir());
+  const removed = removeDownloadedRuntime(dataDir);
   runtimeLastError = null;
   if (removed) {
     recycleWorkerIfIdle();
     logMsg('info', '已移除下载的原生 ONNX 运行时，将回退至 WASM');
   }
-  const status = getNativeRuntimeStatus();
-  broadcastNativeRuntimeStatus(status);
-  return status;
-}
-
-function maybeScheduleAutoNativeRuntimeDownload(): void {
-  if (autoDownloadScheduled) return;
-  autoDownloadScheduled = true;
-
-  if (!isOnnxModelEnabled() || !isAutoDownloadEnabled()) return;
-  const resolved = resolveNativeRuntimeState({
-    pluginDir: getPluginDir(),
-    dataDir: getDataDir(),
-  });
-  if (resolved.source === 'bundled') return;
-  if (resolved.source === 'downloaded' && !resolved.needsUpdate) return;
-  if (!resolved.canDownload) return;
-
-  setTimeout(() => {
-    if (!isOnnxModelEnabled() || !isAutoDownloadEnabled()) return;
-    void installNativeRuntime('auto');
-  }, 3000);
+  return getNativeRuntimeStatus();
 }
 
 function getCacheFilePath(): string {
-  return join(getDataDir(), 'analysis-cache.json');
+  return join(dataDir, 'analysis-cache.json');
 }
 
 function ensureCacheLoaded(): void {
@@ -737,26 +626,9 @@ function persistCache(): void {
   }
 }
 
-function getOwnerKey(event?: ElectronIpcEvent): string {
-  const senderId = event?.sender?.id;
-  return senderId !== undefined ? `wc:${senderId}` : 'default';
-}
-
 function cancelOwnerAnalysis(ownerKey: string): void {
   if (!worker) return;
   worker.postMessage({ type: 'cancel', ownerKey });
-}
-
-function watchSenderDestroy(event?: ElectronIpcEvent): void {
-  const sender = event?.sender;
-  if (!sender || sender.id === undefined || typeof sender.once !== 'function') return;
-  const ownerKey = `wc:${sender.id}`;
-  if (watchedDestroyOwners.has(ownerKey)) return;
-  watchedDestroyOwners.add(ownerKey);
-  sender.once('destroyed', () => {
-    watchedDestroyOwners.delete(ownerKey);
-    cancelOwnerAnalysis(ownerKey);
-  });
 }
 
 function recordOnnxDebugScores(
@@ -782,7 +654,7 @@ function recordOnnxDebugScores(
       segments: result.segments,
       cues,
     };
-    writeFileSync(join(getDataDir(), 'last-onnx-scores.json'), JSON.stringify(dump), 'utf-8');
+    writeFileSync(join(dataDir, 'last-onnx-scores.json'), JSON.stringify(dump), 'utf-8');
 
     const buckets = new Map<number, { maxProb: number; at: number }>();
     for (const cue of cues) {
@@ -806,13 +678,10 @@ function recordOnnxDebugScores(
 }
 
 async function analyzeVideo(
+  ownerKey: string,
   req: AnalyzeVideoRequest,
-  event?: ElectronIpcEvent,
 ): Promise<AnalyzeVideoResponse> {
   ensureCacheLoaded();
-  watchSenderDestroy(event);
-
-  const ownerKey = getOwnerKey(event);
   const cacheKey = buildAnalysisCacheKey(req.payload);
   const flightKey = `${ownerKey}:${cacheKey}`;
 
@@ -870,7 +739,7 @@ async function analyzeVideo(
 }
 
 function getStatsFilePath(): string {
-  return join(getDataDir(), 'usage-stats.json');
+  return join(dataDir, 'usage-stats.json');
 }
 
 function getUsageStats(): UsageStats {
@@ -901,100 +770,79 @@ function resetUsageStats(): UsageStats {
   return saveUsageStats({ ...DEFAULT_USAGE_STATS });
 }
 
-function readPluginConfig(): Record<string, unknown> {
-  try {
-    const loader = (globalThis as unknown as { BiliLoader?: BiliLoaderGlobal }).BiliLoader;
-    return loader?.api?.readConfig?.(BILILOADER_PLUGIN_ID) ?? {};
-  } catch {
-    return {};
-  }
+// Electron 22 only adds the loader preload to BrowserWindows. Share that same
+// entry with the single-window player, leaving other BrowserViews untouched.
+const playerPreloads = new WeakMap<ElectronWebContents['session'], string>();
+
+export function onBrowserWindowCreated({
+  webContents,
+}: {
+  webContents: ElectronWebContents;
+}): void {
+  if (webContents.session.registerPreloadScript) return;
+  const preload = webContents
+    ._getPreloadPaths?.()
+    .find((path) => path.endsWith(join('src', 'hooks', 'preload.js')));
+  if (preload) playerPreloads.set(webContents.session, preload);
 }
 
-function writePluginConfigPatch(patch: Partial<BiliLoaderPluginConfig>): BiliLoaderPluginConfig {
-  const current = readPluginConfig();
-  const next: BiliLoaderPluginConfig = {
-    ...BILILOADER_DEFAULT_CONFIG,
-    ...(current as Partial<BiliLoaderPluginConfig>),
-    ...patch,
-    enableChromeAI: false,
-  };
-  try {
-    const loader = (globalThis as unknown as { BiliLoader?: BiliLoaderGlobal }).BiliLoader;
-    const saved = loader?.api?.writeConfig?.(BILILOADER_PLUGIN_ID, next as unknown as Record<string, unknown>);
-    if (saved) {
-      for (const wc of webContents?.getAllWebContents() ?? []) {
-        wc.send?.('BiliLoader.configChanged', BILILOADER_PLUGIN_ID, next);
-      }
+function onWebContentsCreated(_event: unknown, contents: ElectronWebContents): void {
+  if (contents.getType() !== 'browserView' || !contents._getPreloadPaths) return;
+  const preload = playerPreloads.get(contents.session);
+  if (!preload) return;
+
+  let isPlayer = false;
+  contents.on('did-start-navigation', (_event, url, inPlace, mainFrame) => {
+    if (mainFrame && !inPlace) {
+      isPlayer = /^https:\/\/bilipc\.bilibili\.com\/player\.html(?:[?#]|$)/.test(url);
     }
-  } catch (err) {
-    logMsg('warn', `写入配置失败: ${err instanceof Error ? err.message : String(err)}`);
-  }
-  return next;
-}
-
-function getRendererUrl(): string {
-  const loader = (globalThis as unknown as { BiliLoader?: BiliLoaderGlobal }).BiliLoader;
-  const rendererPath =
-    loader?.plugins?.[BILILOADER_PLUGIN_ID]?.path?.injects?.renderer ??
-    join(getPluginDir(), 'src', 'renderer.js');
-  return `local:///${rendererPath}`;
-}
-
-function attachBrowserViewPreloadSupport(): void {
-  if (viewHookRegistered) return;
-  viewHookRegistered = true;
-
-  const preloadPath = join(__dirname, 'preload.js');
-  app.on('web-contents-created', (_event, wc) => {
-    if (wc.getType?.() !== 'browserView') return;
-    if (typeof wc._getPreloadPaths !== 'function') return;
-
-    const origGetPreloadPaths = wc._getPreloadPaths.bind(wc);
-    wc._getPreloadPaths = () => {
-      const paths = origGetPreloadPaths();
-      const hasBiliLoaderPreload = paths.some((p) => p.endsWith(join('hooks', 'preload.js')));
-      if (hasBiliLoaderPreload || paths.includes(preloadPath)) return paths;
-      return [...paths, preloadPath];
-    };
-    logMsg('info', '已为单窗口播放器 BrowserView 挂载 BiliSkip 预加载脚本');
   });
+  const getPaths = contents._getPreloadPaths.bind(contents);
+  contents._getPreloadPaths = () => {
+    const paths = getPaths();
+    return isPlayer && !paths.includes(preload) ? [...paths, preload] : paths;
+  };
 }
 
-const apiMethods: Record<string, (event: ElectronIpcEvent, ...args: unknown[]) => unknown> = {
-  readConfig: () => readPluginConfig(),
-  writeConfig: (_event, patch) =>
-    writePluginConfigPatch((patch ?? {}) as Partial<BiliLoaderPluginConfig>),
-  getRendererUrl: () => getRendererUrl(),
-  fetchSignals: (_event, req) => fetchSignals(req as FetchSignalsRequest),
-  analyzeVideo: (event, req) => analyzeVideo(req as AnalyzeVideoRequest, event),
-  cancelAnalysis: (event) => {
-    cancelOwnerAnalysis(getOwnerKey(event));
-    return true;
-  },
-  getUsageStats: () => getUsageStats(),
-  recordUsageEvent: (_event, usageEvent) => recordUsageEvent(usageEvent as UsageEvent),
-  resetUsageStats: () => resetUsageStats(),
-  getNativeRuntimeStatus: () => getNativeRuntimeStatus(),
-  installNativeRuntime: () => installNativeRuntime('manual'),
-  removeNativeRuntime: () => removeNativeRuntime(),
-  log: (_event, level, message) => {
-    const lvl = level === 'error' || level === 'warn' ? level : 'info';
-    logMsg(lvl, String(message ?? ''));
-  },
-};
+export function onActivate(ctx: MainContext): void {
+  // User plugins live under <profile>/plugins/<folder>, alongside <profile>/data.
+  dataDir = resolve(pluginDir, '..', '..', 'data', ctx.pluginId);
+  mkdirSync(dataDir, { recursive: true });
 
-export function onBrowserWindowCreated(): void {
-  if (ipcRegistered) return;
-  ipcRegistered = true;
+  const { config, ipc } = ctx;
+  ipc.handle('fetchSignals', fetchSignals);
+  ipc.handle('analyzeVideo', analyzeVideo);
+  ipc.handle('cancelAnalysis', cancelOwnerAnalysis);
+  ipc.handle('getUsageStats', getUsageStats);
+  ipc.handle('recordUsageEvent', recordUsageEvent);
+  ipc.handle('resetUsageStats', resetUsageStats);
+  ipc.handle('getNativeRuntimeStatus', getNativeRuntimeStatus);
+  ipc.handle('installNativeRuntime', () => installNativeRuntime('manual'));
+  ipc.handle('removeNativeRuntime', removeNativeRuntime);
+  ipc.handle('log', logMsg);
 
-  attachBrowserViewPreloadSupport();
-  maybeScheduleAutoNativeRuntimeDownload();
-  logMsg('info', `主进程 IPC 已注册 (pluginDir=${getPluginDir()})`);
-  ipcMain.handle('BiliLoader.biliskip.api', async (event, method: string, ...args: unknown[]) => {
-    const fn = apiMethods[method];
-    if (!fn) {
-      throw new Error(`未知 BiliSkip IPC 方法: ${method}`);
-    }
-    return await Promise.resolve(fn(event, ...args));
+  autoDownloadEnabled = config.get('autoDownloadNativeRuntime');
+  let shouldDownload = autoDownloadEnabled && config.get('enableOnnxModel');
+  if (shouldDownload && getNativeRuntimeStatus().phase === 'idle') {
+    autoDownloadTimer = setTimeout(() => {
+      autoDownloadTimer = undefined;
+      void installNativeRuntime('auto');
+    }, 3000);
+  }
+  config.onChange((settings) => {
+    autoDownloadEnabled = settings.autoDownloadNativeRuntime;
+    const enabled = autoDownloadEnabled && settings.enableOnnxModel;
+    if (enabled === shouldDownload) return;
+    shouldDownload = enabled;
+    clearTimeout(autoDownloadTimer);
+    autoDownloadTimer = undefined;
+    if (enabled) void installNativeRuntime('auto');
+  });
+
+  app.on('web-contents-created', onWebContentsCreated);
+  ctx.onDispose(() => {
+    clearTimeout(autoDownloadTimer);
+    app.removeListener('web-contents-created', onWebContentsCreated);
+    if (worker) void worker.terminate();
   });
 }

@@ -1,4 +1,5 @@
 {
+  "$schema": "https://raw.githubusercontent.com/JoinChang/BiliLoader/main/packages/core/src/plugin_loader/manifest.schema.json",
   "manifest_version": 1,
   "id": "biliskip",
   "type": "extension",
@@ -11,10 +12,10 @@
   },
   "homepage": "https://github.com/wsyzxjn/biliskip",
   "repository": "https://github.com/wsyzxjn/biliskip",
+  "defaults": "./defaults.json",
   "assets": "./assets",
   "injects": {
     "main": "./src/main.js",
-    "preload": "./src/preload.js",
     "renderer": "./src/renderer.js"
   }
 }

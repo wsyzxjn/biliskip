@@ -10,22 +10,11 @@ import {
   partitionSegments,
   SENSITIVITY_MODES,
   SENSITIVITY_PRESETS,
-  thresholdToMode,
-  type SensitivityMode,
 } from '../shared/meta.ts';
-import {
-  DEFAULT_USAGE_STATS,
-  type DetectionResult,
-  type UsageStats,
-  type VideoContext,
-} from '../types/index.ts';
+import type { DetectionResult, UsageStats, VideoContext } from '../types/index.ts';
 import { PlayerInspector, type InspectorState } from './inspector.ts';
-import {
-  BILILOADER_DEFAULT_CONFIG,
-  type BiliLoaderPluginConfig,
-  type BiliSkipBridge,
-  type NativeRuntimeStatus,
-} from './types.ts';
+import defaults from './defaults.json' with { type: 'json' };
+import type { BiliLoaderPluginConfig, NativeRuntimeStatus, PluginMethods } from './types.ts';
 
 interface BiliPlayerManifest {
   bvid?: string;
@@ -40,22 +29,33 @@ interface BiliPlayerInstance {
   seek?: (time: number) => void;
 }
 
-interface BiliLoaderConfigManager {
-  get(key: string): unknown;
-  set(key: string, value: unknown): Promise<boolean>;
-}
-
-interface BiliLoaderAssetsManager {
-  url(path: string): string;
-}
-
-interface BiliLoaderPluginContext {
-  pluginId: string;
-  config: BiliLoaderConfigManager;
-  assets: BiliLoaderAssetsManager;
+interface RendererContext {
+  config: {
+    get<K extends keyof BiliLoaderPluginConfig>(key: K): BiliLoaderPluginConfig[K];
+    set<K extends keyof BiliLoaderPluginConfig>(
+      key: K,
+      value: BiliLoaderPluginConfig[K],
+    ): Promise<boolean>;
+    onChange(listener: (key: keyof BiliLoaderPluginConfig, value: unknown) => void): () => void;
+  };
+  ipc: {
+    invoke<M extends keyof PluginMethods>(
+      method: M,
+      ...args: Parameters<PluginMethods[M]>
+    ): Promise<Awaited<ReturnType<PluginMethods[M]>>>;
+  };
+  assets: { url(path: string): string };
+  signal: AbortSignal;
+  onDispose(cleanup: () => void): void;
 }
 
 interface BiliLoaderSettingsView {
+  bind(
+    config: RendererContext['config'],
+    key: keyof BiliLoaderPluginConfig,
+    control: BiliComponentsApi['Checkbox'] | BiliComponentsApi['Select'],
+    props: Record<string, unknown>,
+  ): unknown;
   createSettingsItem(options: { name: string; className: string; children: unknown[] }): void;
 }
 
@@ -78,62 +78,32 @@ interface VueGlobal {
     props?: Record<string, unknown> | null,
     children?: unknown,
   ): unknown;
-  reactive?<T extends object>(target: T): T;
-  onUnmounted?(fn: () => void): void;
+  reactive<T extends object>(target: T): T;
 }
 
 declare global {
   interface Window {
-    __biliskip__?: BiliSkipBridge;
     biliPlayer?: BiliPlayerInstance;
-    BiliComponents?: BiliComponentsApi;
+    BiliComponents: BiliComponentsApi;
   }
 }
 
 declare const Vue: VueGlobal;
 
-export const configDefaults: BiliLoaderPluginConfig = { ...BILILOADER_DEFAULT_CONFIG };
-
-const STYLE_LINK_ID = 'biliskip-player-styles';
-const PANEL_STYLE_LINK_ID = 'biliskip-panel-styles';
-const STATS_TEXT_ID = 'biliskip-usage-stats-text';
-const RUNTIME_TEXT_ID = 'biliskip-native-runtime-text';
 const POLL_INTERVAL_MS = 800;
+const configKeys = Object.keys(defaults) as (keyof BiliLoaderPluginConfig)[];
 
-let configManager: BiliLoaderConfigManager | null = null;
-let assetsManager: BiliLoaderAssetsManager | null = null;
-let currentConfig: BiliLoaderPluginConfig = { ...BILILOADER_DEFAULT_CONFIG };
-let activePlayerApp: DesktopPlayerApp | null = null;
-let unsubscribeConfig: (() => void) | null = null;
-
-function readConfigSnapshot(mgr: BiliLoaderConfigManager): BiliLoaderPluginConfig {
-  const merged: BiliLoaderPluginConfig = { ...BILILOADER_DEFAULT_CONFIG };
-  for (const key of Object.keys(BILILOADER_DEFAULT_CONFIG) as Array<keyof BiliLoaderPluginConfig>) {
-    const value = mgr.get(key);
-    if (value !== undefined) {
-      (merged as unknown as Record<string, unknown>)[key] = value;
-    }
-  }
-  merged.enableChromeAI = false;
-  return merged;
+function readConfigSnapshot(config: RendererContext['config']): BiliLoaderPluginConfig {
+  return Object.fromEntries(configKeys.map((key) => [key, config.get(key)])) as BiliLoaderPluginConfig;
 }
 
-function injectPlayerStyles(): void {
-  if (!document.getElementById(STYLE_LINK_ID)) {
-    const href = assetsManager?.url('content.css') ?? 'local://plugin/biliskip/content.css';
+function injectPlayerStyles(ctx: RendererContext): void {
+  for (const path of ['content.css', 'player.css']) {
     const link = document.createElement('link');
-    link.id = STYLE_LINK_ID;
     link.rel = 'stylesheet';
-    link.href = href;
+    link.href = ctx.assets.url(path);
     document.head.appendChild(link);
-  }
-  if (!document.getElementById(PANEL_STYLE_LINK_ID)) {
-    const panelHref = assetsManager?.url('player.css') ?? 'local://plugin/biliskip/player.css';
-    const panelLink = document.createElement('link');
-    panelLink.id = PANEL_STYLE_LINK_ID;
-    panelLink.rel = 'stylesheet';
-    panelLink.href = panelHref;
-    document.head.appendChild(panelLink);
+    ctx.onDispose(() => link.remove());
   }
 }
 
@@ -205,13 +175,19 @@ class DesktopPlayerApp {
   private runToken = 0;
   private disposed = false;
 
-  constructor() {
+  private readonly ctx: RendererContext;
+  private readonly ownerKey = crypto.randomUUID();
+  private config: BiliLoaderPluginConfig;
+
+  constructor(ctx: RendererContext) {
+    this.ctx = ctx;
+    this.config = readConfigSnapshot(ctx.config);
     this.inspector = new PlayerInspector({
       onJump: (time) => this.seekTo(time),
       onToggleIgnore: (segmentId, ignored) => {
         this.controller.setSegmentIgnored(segmentId, ignored);
         if (ignored) {
-          void window.__biliskip__?.recordUsageEvent({ kind: 'skip_undone' });
+          void this.ctx.ipc.invoke('recordUsageEvent', { kind: 'skip_undone' });
         }
         if (this.currentResult) {
           this.currentResult = {
@@ -227,32 +203,52 @@ class DesktopPlayerApp {
         void this.checkAndAnalyze(true);
       },
       onToggleAutoSkip: (next) => {
-        void window.__biliskip__?.writeConfig({ autoSkip: next });
+        void ctx.config.set('autoSkip', next);
       },
       onSelectMode: (mode) => {
-        void window.__biliskip__?.writeConfig({ minConfidence: modeToThreshold(mode) });
+        void ctx.config.set('minConfidence', modeToThreshold(mode));
       },
     });
   }
 
   start(): void {
-    injectPlayerStyles();
-    window.addEventListener('popstate', this.onPotentialChange);
-    window.addEventListener('hashchange', this.onPotentialChange);
-    window.addEventListener('pagehide', this.onPageHide);
+    const { ctx } = this;
+    injectPlayerStyles(ctx);
+    ctx.onDispose(
+      ctx.config.onChange(() => {
+        const prev = this.config;
+        this.config = readConfigSnapshot(ctx.config);
+        this.onConfigUpdated(prev, this.config);
+      }),
+    );
+    window.addEventListener('popstate', this.onPotentialChange, { signal: ctx.signal });
+    window.addEventListener('hashchange', this.onPotentialChange, { signal: ctx.signal });
+    // BiliLoader closes its IPC bindings on pagehide. Cancel while they are still live.
+    window.addEventListener('beforeunload', this.destroy, { signal: ctx.signal });
+    ctx.onDispose(this.destroy);
     this.pollTimer = window.setInterval(this.onPollTick, POLL_INTERVAL_MS);
-    window.__biliskip__?.log('info', `播放器页已挂载 (${location.href})`);
+    this.log('info', `播放器页已挂载 (${location.href})`);
     this.renderInspector();
     void this.checkAndAnalyze(false);
   }
 
-  destroy(): void {
+  private log(level: 'info' | 'warn', message: string): void {
+    void this.ctx.ipc.invoke('log', level, message).catch(() => {});
+  }
+
+  private async cancelAnalysis(): Promise<void> {
+    try {
+      await this.ctx.ipc.invoke('cancelAnalysis', this.ownerKey);
+    } catch (error) {
+      if (!this.ctx.signal.aborted) console.warn('[BiliSkip] 取消分析失败', error);
+    }
+  }
+
+  private destroy = (): void => {
+    if (this.disposed) return;
     this.disposed = true;
     this.runToken++;
-    void window.__biliskip__?.cancelAnalysis().catch(() => {});
-    window.removeEventListener('popstate', this.onPotentialChange);
-    window.removeEventListener('hashchange', this.onPotentialChange);
-    window.removeEventListener('pagehide', this.onPageHide);
+    void this.cancelAnalysis();
     if (this.pollTimer !== null) {
       window.clearInterval(this.pollTimer);
       this.pollTimer = null;
@@ -265,11 +261,12 @@ class DesktopPlayerApp {
     }
     this.overlay.clear();
     this.inspector.clear();
-  }
+  };
 
-  onConfigUpdated(prev: BiliLoaderPluginConfig, next: BiliLoaderPluginConfig): void {
+  private onConfigUpdated(prev: BiliLoaderPluginConfig, next: BiliLoaderPluginConfig): void {
     if (!next.enabled) {
-      void window.__biliskip__?.cancelAnalysis().catch(() => {});
+      this.runToken++;
+      void this.cancelAnalysis();
       this.overlay.clear();
       this.inspector.clear();
       return;
@@ -291,10 +288,6 @@ class DesktopPlayerApp {
       this.renderInspector();
     }
   }
-
-  private onPageHide = (): void => {
-    void window.__biliskip__?.cancelAnalysis().catch(() => {});
-  };
 
   private isSameVideoTarget(identity: DetectedVideoIdentity): boolean {
     const prev = this.currentTarget;
@@ -324,8 +317,8 @@ class DesktopPlayerApp {
     }
     // Bpx player occasionally rebuilds progress bar DOM on resize/fullscreen.
     if (
-      currentConfig.enabled &&
-      currentConfig.showProgressMarkers &&
+      this.config.enabled &&
+      this.config.showProgressMarkers &&
       this.currentResult &&
       this.controller.getSegments().length > 0 &&
       !document.getElementById('biliskip-progress-layer')
@@ -389,9 +382,9 @@ class DesktopPlayerApp {
   };
 
   private onTimeUpdate = (): void => {
-    if (!currentConfig.enabled || !this.videoEl) return;
+    if (!this.config.enabled || !this.videoEl) return;
     const duration = this.getDuration();
-    const decision = this.controller.evaluate(this.videoEl.currentTime, currentConfig.autoSkip, {
+    const decision = this.controller.evaluate(this.videoEl.currentTime, this.config.autoSkip, {
       duration,
     });
     if (!decision.shouldSkip || !decision.segment || decision.targetTime === undefined) return;
@@ -401,20 +394,20 @@ class DesktopPlayerApp {
       duration > 0 ? Math.min(duration - 0.5, decision.targetTime) : decision.targetTime;
 
     this.seekTo(target);
-    window.__biliskip__?.log(
+    this.log(
       'info',
       `自动跳过 ${this.currentVideo?.bvid ?? ''} ${beforeTime.toFixed(1)}s -> ${target.toFixed(1)}s`,
     );
-    void window.__biliskip__?.recordUsageEvent({
+    void this.ctx.ipc.invoke('recordUsageEvent', {
       kind: 'segment_skipped',
       seconds: Math.max(0, target - beforeTime),
     });
 
-    if (currentConfig.showSkipToast) {
+    if (this.config.showSkipToast) {
       this.overlay.showSkipToast(decision.segment, () => {
         const undo = this.controller.undoLastSkip();
         if (undo) {
-          void window.__biliskip__?.recordUsageEvent({ kind: 'skip_undone' });
+          void this.ctx.ipc.invoke('recordUsageEvent', { kind: 'skip_undone' });
           this.seekTo(undo.returnTime);
           if (this.currentResult) {
             this.currentResult = {
@@ -430,14 +423,14 @@ class DesktopPlayerApp {
   };
 
   private refreshOverlay(): void {
-    if (!currentConfig.enabled || !this.currentResult) {
+    if (!this.config.enabled || !this.currentResult) {
       this.overlay.clear();
       return;
     }
     this.overlay.renderProgressMarkers(
       this.controller.getSegments(),
       this.getDuration(),
-      currentConfig.showProgressMarkers,
+      this.config.showProgressMarkers,
     );
   }
 
@@ -449,15 +442,14 @@ class DesktopPlayerApp {
       segments: this.controller.getSegments(),
       signalCounts: this.currentSignalCounts,
       error: this.currentError,
-      config: currentConfig,
-      visible: currentConfig.enabled && currentConfig.showInspectorPill,
+      config: this.config,
+      visible: this.config.enabled && this.config.showInspectorPill,
     });
   }
 
   private async checkAndAnalyze(force: boolean): Promise<void> {
     if (this.disposed) return;
-    const bridge = window.__biliskip__;
-    if (!bridge) return;
+    const { ipc } = this.ctx;
 
     const identity = detectCurrentVideoIdentity();
     if (!identity) return;
@@ -469,8 +461,8 @@ class DesktopPlayerApp {
     this.currentKey = identity.key;
     this.currentTarget = { ...identity };
     const token = ++this.runToken;
-    void bridge.cancelAnalysis().catch(() => {});
-    bridge.log('info', `检测到视频切换: ${identity.key}`);
+    void this.cancelAnalysis();
+    this.log('info', `检测到视频切换: ${identity.key}`);
     this.controller.reset();
     this.overlay.clear();
     this.currentResult = null;
@@ -478,7 +470,7 @@ class DesktopPlayerApp {
     this.currentSignalCounts = undefined;
     this.currentError = undefined;
 
-    if (!currentConfig.enabled) {
+    if (!this.config.enabled) {
       this.currentStatus = 'idle';
       this.renderInspector();
       return;
@@ -490,13 +482,13 @@ class DesktopPlayerApp {
     this.renderInspector();
 
     try {
-      const fetched = await bridge.fetchSignals({
+      const fetched = await ipc.invoke('fetchSignals', {
         bvid: identity.bvid,
         aid: identity.aid,
         cid: identity.cid,
         page: identity.page,
-        enableDanmaku: currentConfig.enableDanmakuFusion,
-        enableComments: currentConfig.enableCommentAirdrop,
+        enableDanmaku: this.config.enableDanmakuFusion,
+        enableComments: this.config.enableCommentAirdrop,
       });
       if (this.disposed || token !== this.runToken) return;
 
@@ -508,10 +500,11 @@ class DesktopPlayerApp {
           if (this.disposed || token !== this.runToken) return;
           if (rendererSubs.length > 0) {
             subtitles = rendererSubs;
-            bridge.log('info', `渲染进程回退拉取字幕成功 (${video.bvid}): ${subtitles.length} 条`);
+            this.log('info', `渲染进程回退拉取字幕成功 (${video.bvid}): ${subtitles.length} 条`);
           }
         } catch (subErr) {
-          bridge.log(
+          if (this.disposed || token !== this.runToken) return;
+          this.log(
             'warn',
             `渲染进程拉取字幕失败 (${video.bvid}): ${subErr instanceof Error ? subErr.message : String(subErr)}`,
           );
@@ -540,7 +533,7 @@ class DesktopPlayerApp {
         subtitles,
         danmaku,
         comments,
-        config: { ...currentConfig, enableChromeAI: false },
+        config: { ...this.config, enableChromeAI: false },
       };
 
       // Phase 1 (<10ms): instant local multi-signal pass while ONNX refines in worker thread.
@@ -571,7 +564,7 @@ class DesktopPlayerApp {
       }
       this.renderInspector();
 
-      const resp = await bridge.analyzeVideo({ payload, force });
+      const resp = await ipc.invoke('analyzeVideo', this.ownerKey, { payload, force });
       if (this.disposed || token !== this.runToken || resp.cancelled || !resp.result) return;
       const result = resp.result;
 
@@ -588,7 +581,7 @@ class DesktopPlayerApp {
       );
 
       const { skipSegments } = partitionSegments(result.segments);
-      void bridge.recordUsageEvent({
+      void ipc.invoke('recordUsageEvent', {
         kind: 'video_scanned',
         hasAd: skipSegments.length > 0,
       });
@@ -604,7 +597,7 @@ class DesktopPlayerApp {
       if (this.disposed || token !== this.runToken) return;
       const msg = err instanceof Error ? err.message : String(err);
       console.warn('[BiliSkip] 分析失败:', err);
-      bridge.log('warn', `分析失败 (${identity.key}): ${msg}`);
+      this.log('warn', `分析失败 (${identity.key}): ${msg}`);
       this.currentStatus = 'error';
       this.currentError = msg;
       this.overlay.showStatusBadge('B站跳恰饭 · 信号获取失败', 3500);
@@ -619,67 +612,19 @@ function formatStatsLine(stats: UsageStats): string {
   return `已扫描 ${stats.videosScanned} 个视频 · 已跳过 ${stats.segmentsSkipped} 处 · 撤销率 ${undoRate}% · 累计省时 ${formatDurationCompact(stats.secondsSaved)}`;
 }
 
-function subscribeConfigUpdates(): void {
-  unsubscribeConfig?.();
-  unsubscribeConfig =
-    window.__biliskip__?.onConfigChanged((incoming) => {
-      const prev = currentConfig;
-      currentConfig = { ...BILILOADER_DEFAULT_CONFIG, ...incoming, enableChromeAI: false };
-      activePlayerApp?.onConfigUpdated(prev, currentConfig);
-    }) ?? null;
-}
-
-function ensurePlayerAppStarted(): void {
-  if (activePlayerApp) return;
-  activePlayerApp = new DesktopPlayerApp();
-  activePlayerApp.start();
-}
-
-export const onReady = (ctx: BiliLoaderPluginContext): void => {
-  configManager = ctx.config;
-  assetsManager = ctx.assets;
-  currentConfig = readConfigSnapshot(ctx.config);
-  subscribeConfigUpdates();
-};
-
-export const onPageLoaded = async (url: string): Promise<void> => {
-  if (url.includes('/player.html') || location.pathname.endsWith('/player.html')) {
-    ensurePlayerAppStarted();
+export function onPageLoaded(url: string, ctx: RendererContext): void {
+  if (new URL(url).pathname.endsWith('/player.html')) {
+    new DesktopPlayerApp(ctx).start();
   }
-};
-
-// Self-bootstrap when loaded directly inside single-window player BrowserView.
-if (
-  typeof window !== 'undefined' &&
-  window.__biliskip__?.standalonePlayer &&
-  location.pathname.endsWith('/player.html')
-) {
-  void (async () => {
-    try {
-      const saved = await window.__biliskip__?.readConfig();
-      currentConfig = { ...BILILOADER_DEFAULT_CONFIG, ...(saved ?? {}), enableChromeAI: false };
-    } catch {
-      currentConfig = { ...BILILOADER_DEFAULT_CONFIG };
-    }
-    subscribeConfigUpdates();
-    ensurePlayerAppStarted();
-  })();
 }
-
-export const onPageUnloaded = (): void => {
-  if (activePlayerApp) {
-    activePlayerApp.destroy();
-    activePlayerApp = null;
-  }
-};
 
 function formatMegabytes(bytes: number | undefined): string {
-  if (!bytes || !Number.isFinite(bytes)) return '';
+  if (bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return '';
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function formatNativeRuntimeStatus(status: NativeRuntimeStatus | null): string {
-  if (!status) return '加速引擎：检测中...';
+function formatNativeRuntimeStatus(status: NativeRuntimeStatus): string {
+  if (status.phase === 'scheduled') return '加速引擎：即将自动下载原生加速包';
   if (status.phase === 'downloading') {
     const total = status.totalBytes || status.downloadSize || 0;
     const received = status.downloadedBytes || 0;
@@ -706,233 +651,167 @@ function formatNativeRuntimeStatus(status: NativeRuntimeStatus | null): string {
   return `加速引擎：WASM 兜底（可安装原生 ONNX 加速${sizeHint}）`;
 }
 
-export const onSettingsPageLoaded = async (view: BiliLoaderSettingsView): Promise<void> => {
-  const components = window.BiliComponents;
-  if (!components || !configManager) return;
-  const { Checkbox, Select, Button, FlexRow, Margin, Toast } = components;
-  const cfg = configManager;
+export async function onSettingsPageLoaded(
+  view: BiliLoaderSettingsView,
+  ctx: RendererContext,
+): Promise<void> {
+  const { config, ipc, signal } = ctx;
+  const { Checkbox, Select, Button, FlexRow, Margin, Toast } = window.BiliComponents;
+  const [stats, status] = await Promise.all([
+    ipc.invoke('getUsageStats'),
+    ipc.invoke('getNativeRuntimeStatus'),
+  ]);
+  if (signal.aborted) return;
 
-  let initialStats: UsageStats = { ...DEFAULT_USAGE_STATS };
-  try {
-    const loaded = await window.__biliskip__?.getUsageStats();
-    if (loaded) initialStats = loaded;
-  } catch {
-    // Keep default stats
+  const state = Vue.reactive({ stats, status, busy: false });
+  const installing = () =>
+    state.status.phase === 'downloading' || state.status.phase === 'extracting';
+
+  // Plugin IPC is request/response only. Refresh progress only during an install.
+  let timer: number | undefined;
+  async function refreshStatus(): Promise<void> {
+    window.clearTimeout(timer);
+    const next = await ipc.invoke('getNativeRuntimeStatus');
+    if (signal.aborted) return;
+    state.status = next;
+    scheduleRefresh();
   }
+  function scheduleRefresh(): void {
+    window.clearTimeout(timer);
+    if (!signal.aborted && (state.status.phase === 'scheduled' || installing() || state.busy)) {
+      timer = window.setTimeout(() => void refreshStatus(), 500);
+    }
+  }
+  scheduleRefresh();
+  ctx.onDispose(() => window.clearTimeout(timer));
+  ctx.onDispose(
+    config.onChange((key) => {
+      if (key === 'autoDownloadNativeRuntime' || key === 'enableOnnxModel') void refreshStatus();
+    }),
+  );
 
-  let initialRuntimeStatus: NativeRuntimeStatus | null = null;
-  try {
-    initialRuntimeStatus = (await window.__biliskip__?.getNativeRuntimeStatus()) ?? null;
-  } catch {
-    // Keep null status
+  async function changeRuntime(
+    action: 'installNativeRuntime' | 'removeNativeRuntime',
+  ): Promise<void> {
+    state.busy = true;
+    scheduleRefresh();
+    try {
+      const next = await ipc.invoke(action);
+      if (signal.aborted) return;
+      state.status = next;
+      if (action === 'removeNativeRuntime') {
+        Toast.show({ content: '已移除原生加速包，将回退至 WASM' });
+      } else if (next.phase === 'ready') {
+        Toast.show({ content: '原生 ONNX 加速引擎已安装，下个视频即刻生效' });
+      } else if (next.phase === 'error') {
+        Toast.show({ content: `安装失败：${next.error ?? '网络异常'}` });
+      }
+    } finally {
+      state.busy = false;
+      scheduleRefresh();
+    }
   }
 
   const RuntimeStatusRow = {
-    setup() {
-      const reactiveState = Vue.reactive
-        ? Vue.reactive({ status: initialRuntimeStatus, busy: false })
-        : { status: initialRuntimeStatus, busy: false };
-
-      const updateDomFallback = (status: NativeRuntimeStatus | null) => {
-        const el = document.getElementById(RUNTIME_TEXT_ID);
-        if (el) el.textContent = formatNativeRuntimeStatus(status);
-      };
-
-      const unsubscribe = window.__biliskip__?.onNativeRuntimeStatusChanged?.((nextStatus) => {
-        reactiveState.status = nextStatus;
-        if (nextStatus.phase !== 'downloading' && nextStatus.phase !== 'extracting') {
-          reactiveState.busy = false;
-        }
-        updateDomFallback(nextStatus);
-      });
-
-      Vue.onUnmounted?.(() => {
-        unsubscribe?.();
-      });
-
-      return () => {
-        const currentStatus = reactiveState.status;
-        const isWorking =
-          reactiveState.busy ||
-          currentStatus?.phase === 'downloading' ||
-          currentStatus?.phase === 'extracting';
-
-        const rowChildren: unknown[] = [
-          Vue.h(
-            'p',
-            {
-              id: RUNTIME_TEXT_ID,
-              class: 'b_text text2 fs_4',
-              style: 'margin: 0 12px 0 0;',
-            },
-            formatNativeRuntimeStatus(currentStatus),
-          ),
-        ];
-
-        if (currentStatus?.source === 'downloaded' && currentStatus.phase === 'ready') {
-          rowChildren.push(
-            new Button({
-              text: '移除原生包',
-              disabled: isWorking,
-              onClick: async () => {
-                reactiveState.busy = true;
-                try {
-                  const next = await window.__biliskip__?.removeNativeRuntime();
-                  if (next) reactiveState.status = next;
-                  Toast.show({ content: '已移除原生加速包，将回退至 WASM' });
-                } finally {
-                  reactiveState.busy = false;
-                  updateDomFallback(reactiveState.status);
-                }
-              },
-            }),
-          );
-        } else if (currentStatus?.canDownload && currentStatus.source !== 'bundled') {
-          rowChildren.push(
-            new Button({
-              text: isWorking
-                ? '安装中...'
-                : currentStatus.phase === 'error'
-                  ? '重试安装原生加速'
-                  : '立即安装原生加速',
-              disabled: isWorking,
-              onClick: async () => {
-                reactiveState.busy = true;
-                try {
-                  const next = await window.__biliskip__?.installNativeRuntime();
-                  if (next) reactiveState.status = next;
-                  if (next?.phase === 'ready') {
-                    Toast.show({ content: '原生 ONNX 加速引擎已安装，下个视频即刻生效' });
-                  } else if (next?.phase === 'error') {
-                    Toast.show({ content: `安装失败：${next.error ?? '网络异常'}` });
-                  }
-                } finally {
-                  reactiveState.busy = false;
-                  updateDomFallback(reactiveState.status);
-                }
-              },
-            }),
-          );
-        }
-
-        return new FlexRow({
-          children: rowChildren,
-          margin: { marginTop: Margin.XS },
-        }).renderVNode();
-      };
+    render() {
+      const { phase, source, canDownload } = state.status;
+      const busy = state.busy || installing();
+      const children: unknown[] = [
+        Vue.h(
+          'p',
+          { class: 'b_text text2 fs_4', style: 'margin: 0 12px 0 0;' },
+          formatNativeRuntimeStatus(state.status),
+        ),
+      ];
+      if (source === 'downloaded' && phase === 'ready') {
+        children.push(
+          new Button({
+            text: '移除原生包',
+            disabled: busy,
+            onClick: () => changeRuntime('removeNativeRuntime'),
+          }),
+        );
+      } else if (canDownload && source !== 'bundled') {
+        children.push(
+          new Button({
+            text: busy ? '安装中...' : phase === 'error' ? '重试安装原生加速' : '立即安装原生加速',
+            disabled: busy,
+            onClick: () => changeRuntime('installNativeRuntime'),
+          }),
+        );
+      }
+      return new FlexRow({ children, margin: { marginTop: Margin.XS } }).renderVNode();
     },
   };
-
-  const currentMode = thresholdToMode(Number(cfg.get('minConfidence') ?? 0.75));
 
   view.createSettingsItem({
     name: 'B站跳恰饭 (BiliSkip)',
     className: 'bl-biliskip-item',
     children: [
-      new Checkbox({
+      view.bind(config, 'enabled', Checkbox, {
         label: '启用 B站跳恰饭',
-        defaultValue: Boolean(cfg.get('enabled')),
-        onChange: (value: boolean) => cfg.set('enabled', value),
         margin: { marginTop: Margin.MD },
       }),
-      new Checkbox({
+      view.bind(config, 'autoSkip', Checkbox, {
         label: '自动跳过恰饭片段（关闭后仅在进度条标黄）',
-        defaultValue: Boolean(cfg.get('autoSkip')),
-        onChange: (value: boolean) => cfg.set('autoSkip', value),
         margin: { marginTop: Margin.XS },
       }),
-      new Select({
+      view.bind(config, 'minConfidence', Select, {
         label: '识别灵敏度',
-        defaultValue: currentMode,
         options: SENSITIVITY_MODES.map((mode) => ({
           label: SENSITIVITY_PRESETS[mode].selectLabel,
-          value: mode,
+          value: modeToThreshold(mode),
         })),
-        onChange: (mode: SensitivityMode) => cfg.set('minConfidence', modeToThreshold(mode)),
         margin: { marginTop: Margin.MD },
       }),
-      new Checkbox({
+      view.bind(config, 'enableOnnxModel', Checkbox, {
         label: '启用本地 ONNX 深度模型（端侧离线识别）',
-        defaultValue: Boolean(cfg.get('enableOnnxModel')),
-        onChange: (value: boolean) => cfg.set('enableOnnxModel', value),
         margin: { marginTop: Margin.MD },
       }),
-      new Checkbox({
+      view.bind(config, 'autoDownloadNativeRuntime', Checkbox, {
         label: '自动在后台下载本机原生加速引擎（ONNX Runtime，首次约 10–17 MB）',
-        defaultValue: Boolean(cfg.get('autoDownloadNativeRuntime') ?? true),
-        onChange: async (value: boolean) => {
-          await cfg.set('autoDownloadNativeRuntime', value);
-          if (value && Boolean(cfg.get('enableOnnxModel') ?? true)) {
-            const currentStatus = await window.__biliskip__?.getNativeRuntimeStatus();
-            if (
-              currentStatus &&
-              currentStatus.canDownload &&
-              currentStatus.phase !== 'ready' &&
-              currentStatus.phase !== 'downloading' &&
-              currentStatus.phase !== 'extracting'
-            ) {
-              void window.__biliskip__?.installNativeRuntime();
-            }
-          }
-        },
         margin: { marginTop: Margin.XS },
       }),
       Vue.h(RuntimeStatusRow),
-      new Checkbox({
+      view.bind(config, 'enableDanmakuFusion', Checkbox, {
         label: '启用弹幕空降坐标融合',
-        defaultValue: Boolean(cfg.get('enableDanmakuFusion')),
-        onChange: (value: boolean) => cfg.set('enableDanmakuFusion', value),
         margin: { marginTop: Margin.XS },
       }),
-      new Checkbox({
+      view.bind(config, 'enableCommentAirdrop', Checkbox, {
         label: '启用评论区置顶/热评空降融合',
-        defaultValue: Boolean(cfg.get('enableCommentAirdrop')),
-        onChange: (value: boolean) => cfg.set('enableCommentAirdrop', value),
         margin: { marginTop: Margin.XS },
       }),
-      new Checkbox({
+      view.bind(config, 'enableTagIsland', Checkbox, {
         label: '启用非标题标签孤岛交叉识别（游戏/品牌软广增强）',
-        defaultValue: Boolean(cfg.get('enableTagIsland')),
-        onChange: (value: boolean) => cfg.set('enableTagIsland', value),
         margin: { marginTop: Margin.XS },
       }),
-      new Checkbox({
+      view.bind(config, 'showProgressMarkers', Checkbox, {
         label: '在进度条高亮标记恰饭区间',
-        defaultValue: Boolean(cfg.get('showProgressMarkers')),
-        onChange: (value: boolean) => cfg.set('showProgressMarkers', value),
         margin: { marginTop: Margin.XS },
       }),
-      new Checkbox({
+      view.bind(config, 'showSkipToast', Checkbox, {
         label: '跳过时在右下角显示「撤销」提示',
-        defaultValue: Boolean(cfg.get('showSkipToast')),
-        onChange: (value: boolean) => cfg.set('showSkipToast', value),
         margin: { marginTop: Margin.XS },
       }),
-      new Checkbox({
+      view.bind(config, 'showInspectorPill', Checkbox, {
         label: '在播放器底栏显示「跳恰饭」观测面板入口',
-        defaultValue: Boolean(cfg.get('showInspectorPill')),
-        onChange: (value: boolean) => cfg.set('showInspectorPill', value),
         margin: { marginTop: Margin.XS },
       }),
       new FlexRow({
         children: [
-          Vue.h(
-            'p',
-            {
-              id: STATS_TEXT_ID,
-              class: 'b_text text2 fs_4',
-              style: 'margin: 0 12px 0 0;',
-            },
-            formatStatsLine(initialStats),
-          ),
+          Vue.h({
+            render: () =>
+              Vue.h(
+                'p',
+                { class: 'b_text text2 fs_4', style: 'margin: 0 12px 0 0;' },
+                formatStatsLine(state.stats),
+              ),
+          }),
           new Button({
             text: '清空统计',
             onClick: async () => {
-              const fresh =
-                (await window.__biliskip__?.resetUsageStats()) ?? { ...DEFAULT_USAGE_STATS };
-              const el = document.getElementById(STATS_TEXT_ID);
-              if (el) el.textContent = formatStatsLine(fresh);
-              Toast.show({ content: 'BiliSkip 本地统计已清零' });
+              state.stats = await ipc.invoke('resetUsageStats');
+              if (!signal.aborted) Toast.show({ content: 'BiliSkip 本地统计已清零' });
             },
           }),
         ],
@@ -940,4 +819,4 @@ export const onSettingsPageLoaded = async (view: BiliLoaderSettingsView): Promis
       }),
     ],
   });
-};
+}

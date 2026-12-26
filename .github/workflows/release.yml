@@ -144,6 +144,7 @@ jobs:
         run: |
           set -euo pipefail
           test -f dist-bililoader/manifest.json
+          test -f dist-bililoader/defaults.json
           test -f dist-bililoader/ort-runtime-manifest.json
           if [ -d dist-bililoader/ort-node ]; then
             echo "::error::Portable BiliLoader bundle must not contain ort-node/"

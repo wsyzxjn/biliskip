@@ -96,6 +96,7 @@ export class PlayerInspector {
 
   clear(): void {
     this.isOpen = false;
+    this.lastState = null;
     if (this.outsideClickBound) {
       document.removeEventListener('click', this.onDocumentClick, true);
       this.outsideClickBound = false;

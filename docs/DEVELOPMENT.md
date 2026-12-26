@@ -28,6 +28,10 @@ npm run build:store       # 构建 Chrome Web Store 发布包（精简开发入�
 npm run build:bililoader  # 仅构建 BiliLoader 插件 -> dist-bililoader/
 ```
 
+桌面端使用 [BiliLoader v0.1.0-beta.3 的插件接口](https://github.com/JoinChang/BiliLoader/blob/v0.1.0-beta.3/README.md#插件开发)。`manifest.json` 声明主进程、渲染进程入口和共享的 `defaults.json`。在 `onActivate` 中注册插件 IPC，播放器通过页面级 `ctx` 调用，设置页通过 `view.bind` 同步配置。每个播放器页面单独标识自己的分析任务，关闭页面或切换视频时只取消本页任务。
+
+单窗口模式下，Electron 22 的播放器使用 BrowserView。插件为同一会话的播放器页面复用 BiliLoader 的预加载脚本。加载器已按会话注册脚本时无需额外注入。插件安装在 `<profile>/plugins/biliskip/`，配置、统计、缓存和下载的原生引擎保存在 `<profile>/data/biliskip/`。
+
 ---
 
 ## 2. 项目架构

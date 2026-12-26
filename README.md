@@ -41,9 +41,11 @@
 
 ### BiliLoader（B 站 PC 客户端插件）
 
-如果你使用 [BiliLoader](https://github.com/JoinChang/BiliLoader) 注入版哔哩哔哩桌面客户端，推荐使用插件管理 UI 直接安装：
+当前源码使用 [BiliLoader v0.1.0-beta.3](https://github.com/JoinChang/BiliLoader/releases/tag/v0.1.0-beta.3) 引入的插件接口。请先升级加载器并重启 B 站客户端。
 
-#### 方式一：BiliLoader 插件管理 UI 一键安装（推荐）
+> 已发布的 BiliSkip v0.4.0 桌面插件无法在 beta.3 上运行。如果最新发布版仍是 v0.4.0，请使用下方的源码安装方式。
+
+#### 方式一：BiliLoader 插件管理 UI 一键安装
 
 1. 打开 B 站 PC 客户端，进入 **设置 → 插件 → 安装插件**。
 2. 在「远端链接 / GitHub 仓库」输入框填入 `wsyzxjn/biliskip` 并点击 **安装**，重启客户端即可生效（后续可直接在插件页一键检查并更新）。

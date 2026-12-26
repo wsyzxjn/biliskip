@@ -44,7 +44,7 @@ function resolveInstallDir() {
     (process.platform === 'win32'
       ? join(process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'), 'BiliLoader')
       : join(homedir(), '.config', 'BiliLoader'));
-  return join(profile, 'plugins', 'biliskip');
+  return join(profile, 'plugins', pluginManifest.id);
 }
 
 function copyStaticAssets() {
@@ -53,6 +53,7 @@ function copyStaticAssets() {
   mkdirSync(join(outDir, 'ort'), { recursive: true });
 
   cpSync(resolve(rootDir, 'src/bililoader/manifest.json'), join(outDir, 'manifest.json'));
+  cpSync(resolve(rootDir, 'src/bililoader/defaults.json'), join(outDir, 'defaults.json'));
   cpSync(resolve(rootDir, 'src/content/content.css'), join(outDir, 'assets', 'content.css'));
   cpSync(resolve(rootDir, 'src/bililoader/player.css'), join(outDir, 'assets', 'player.css'));
 
@@ -234,16 +235,6 @@ async function buildPlugin() {
       platform: 'node',
       format: 'esm',
       target: 'node16',
-      logLevel: 'info',
-    }),
-    esbuild.build({
-      entryPoints: [resolve(rootDir, 'src/bililoader/preload.ts')],
-      outfile: join(outDir, 'src', 'preload.js'),
-      bundle: true,
-      platform: 'browser',
-      format: 'iife',
-      target: 'chrome108',
-      external: ['electron'],
       logLevel: 'info',
     }),
     esbuild.build({

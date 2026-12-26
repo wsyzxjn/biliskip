@@ -1,38 +1,14 @@
 import type { VideoSignalsRequest, VideoSignalsResponse } from '../bilibili/api.ts';
-import type {
-  AnalyzePayload,
-  DetectionResult,
-  DetectorConfig,
-  UsageEvent,
-  UsageStats,
-} from '../types/index.ts';
+import type { AnalyzePayload, DetectionResult, UsageEvent, UsageStats } from '../types/index.ts';
+import type defaults from './defaults.json';
 
-export const BILILOADER_PLUGIN_ID = 'biliskip';
-
-export interface BiliLoaderPluginConfig extends DetectorConfig {
-  showInspectorPill: boolean;
-  autoDownloadNativeRuntime: boolean;
-}
-
-export const BILILOADER_DEFAULT_CONFIG: BiliLoaderPluginConfig = {
-  enabled: true,
-  autoSkip: true,
-  minConfidence: 0.75,
-  enableChromeAI: false,
-  enableOnnxModel: true,
-  enableDanmakuFusion: true,
-  enableCommentAirdrop: true,
-  enableTagIsland: true,
-  showProgressMarkers: true,
-  showSkipToast: true,
-  showInspectorPill: true,
-  autoDownloadNativeRuntime: true,
-};
+export type BiliLoaderPluginConfig = typeof defaults;
 
 export type NativeRuntimeSource = 'bundled' | 'downloaded' | 'none';
 export type NativeRuntimePhase =
   | 'ready'
   | 'idle'
+  | 'scheduled'
   | 'downloading'
   | 'extracting'
   | 'error'
@@ -65,20 +41,16 @@ export interface AnalyzeVideoResponse {
   cancelled?: boolean;
 }
 
-export interface BiliSkipBridge {
-  standalonePlayer?: boolean;
-  readConfig(): Promise<Partial<BiliLoaderPluginConfig>>;
-  writeConfig(patch: Partial<BiliLoaderPluginConfig>): Promise<BiliLoaderPluginConfig>;
+// BiliLoader passes only method arguments. Each player page owns its queue key.
+export interface PluginMethods {
   fetchSignals(req: FetchSignalsRequest): Promise<FetchSignalsResponse>;
-  analyzeVideo(req: AnalyzeVideoRequest): Promise<AnalyzeVideoResponse>;
-  cancelAnalysis(): Promise<void>;
-  getUsageStats(): Promise<UsageStats>;
-  recordUsageEvent(event: UsageEvent): Promise<UsageStats>;
-  resetUsageStats(): Promise<UsageStats>;
-  getNativeRuntimeStatus(): Promise<NativeRuntimeStatus>;
+  analyzeVideo(ownerKey: string, req: AnalyzeVideoRequest): Promise<AnalyzeVideoResponse>;
+  cancelAnalysis(ownerKey: string): void;
+  getUsageStats(): UsageStats;
+  recordUsageEvent(event: UsageEvent): UsageStats;
+  resetUsageStats(): UsageStats;
+  getNativeRuntimeStatus(): NativeRuntimeStatus;
   installNativeRuntime(): Promise<NativeRuntimeStatus>;
-  removeNativeRuntime(): Promise<NativeRuntimeStatus>;
+  removeNativeRuntime(): NativeRuntimeStatus;
   log(level: 'info' | 'warn' | 'error', message: string): void;
-  onConfigChanged(listener: (config: Partial<BiliLoaderPluginConfig>) => void): () => void;
-  onNativeRuntimeStatusChanged?(listener: (status: NativeRuntimeStatus) => void): () => void;
 }

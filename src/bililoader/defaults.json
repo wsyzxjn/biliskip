@@ -1,0 +1,14 @@
+{
+  "enabled": true,
+  "autoSkip": true,
+  "minConfidence": 0.75,
+  "enableChromeAI": false,
+  "enableOnnxModel": true,
+  "enableDanmakuFusion": true,
+  "enableCommentAirdrop": true,
+  "enableTagIsland": true,
+  "showProgressMarkers": true,
+  "showSkipToast": true,
+  "showInspectorPill": true,
+  "autoDownloadNativeRuntime": true
+}
