@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "B站跳恰饭 · BiliSkip",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "纯端侧离线 AI（ONNX Runtime Web + 弹幕回声融合），实时识别并自动跳过 B站视频中的商业恰饭片段。",
   "icons": {
     "16": "icons/icon16.png",

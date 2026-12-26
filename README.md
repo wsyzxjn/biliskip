@@ -41,9 +41,7 @@
 
 ### BiliLoader（B 站 PC 客户端插件）
 
-当前源码使用 [BiliLoader v0.1.0-beta.3](https://github.com/JoinChang/BiliLoader/releases/tag/v0.1.0-beta.3) 引入的插件接口。请先升级加载器并重启 B 站客户端。
-
-> 已发布的 BiliSkip v0.4.0 桌面插件无法在 beta.3 上运行。如果最新发布版仍是 v0.4.0，请使用下方的源码安装方式。
+BiliSkip v0.4.1 需要 **BiliLoader v0.1.0-beta.3 或更高版本**。建议先升级到 [BiliLoader v0.1.0-beta.4](https://github.com/JoinChang/BiliLoader/releases/tag/v0.1.0-beta.4) 或更新版本，重启 B 站客户端后再安装或更新插件。
 
 #### 方式一：BiliLoader 插件管理 UI 一键安装
 
