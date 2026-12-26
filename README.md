@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://chromewebstore.google.com/detail/chghjoebpieklcocgidkpdjagnbfonfe">Chrome 商店安装</a> ·
-  <a href="https://github.com/wsyzxjn/biliskip/releases/latest">GitHub Releases</a> ·
+  <a href="https://github.com/wsyzxjn/biliskip/releases">GitHub Releases</a> ·
   <a href="#安装方法">安装方法</a> ·
   <a href="#使用说明">使用说明</a> ·
   <a href="docs/DEVELOPMENT.md">开发与模型训练文档</a>
@@ -35,7 +35,7 @@
 
 #### 方式二：手动离线安装（GitHub Releases）
 
-1. 前往 [Releases 最新版本](https://github.com/wsyzxjn/biliskip/releases/latest) 下载 Chrome 扩展压缩包并解压。
+1. 在 [GitHub Releases](https://github.com/wsyzxjn/biliskip/releases) 中找到最新的 Chrome 正式版，下载 `biliskip-vX.Y.Z-chrome.zip` 并解压。Chrome 扩展与 BiliLoader 插件独立发布，版本号可能不同。
 2. 在 Chrome 地址栏打开 `chrome://extensions/`，开启右上角 **开发者模式**。
 3. 点击 **加载已解压的扩展程序**，选择解压后的文件夹即可。
 

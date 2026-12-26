@@ -138,14 +138,20 @@ npm run install:bililoader
 
 ---
 
-## 5. 自动发版 CI（GitHub Release & Chrome Web Store）
+## 5. 分端发布
 
-仓库内置 `.github/workflows/release.yml`，推送 `v*` 标签或手动触发 `workflow_dispatch` 时会自动完成：
+BiliLoader 插件和 Chrome 扩展分别维护版本号。只更新一端时，只修改该端的版本文件，创建并推送该端的签名标签。两端的版本号可以相同，也可以不同。
 
-1. 校验 `manifest.json`、`package.json`、`src/bililoader/manifest.json` 与 Git 标签版本一致；
-2. 执行 `npm ci`、`npm run typecheck`、`npm test`、`npm run build:store` 与 `build-bililoader.mjs --portable --pack-native-runtimes`，校验体积（BiliLoader ZIP < 50 MiB）、无符号链接且无开发产物泄漏，同时打包 `biliskip-vX.Y.Z-bililoader.zip`、`biliskip-vX.Y.Z-chrome.zip` 与 5 平台 `biliskip-ort-node-<platform>-<arch>.tar.gz`；
-3. 推送 `v*` 标签时自动创建/更新 GitHub Release：先上传 `biliskip-vX.Y.Z-bililoader.zip` 保证其位于附件首位（供 BiliLoader UI 输入 `wsyzxjn/biliskip` 直接命中安装与更新），再附加 Chrome ZIP 与原生运行时包（含 `-` 后缀的预发布标签自动标记为 Prerelease 且跳过商店提交）；
-4. 稳定版 `v*` 标签（或手动触发勾选 `publish_cws`）通过 Chrome Web Store API v2 自动上传并提交审核（未配置商店凭据时仅在标签构建中提示并跳过，不影响 GitHub Release）。
+| 发布目标 | 版本文件 | 正式版标签 | 发布内容 |
+| --- | --- | --- | --- |
+| [BiliLoader](../.github/workflows/release.yml) | `src/bililoader/manifest.json` | `vX.Y.Z` | 桌面 ZIP、各平台原生运行时，更新 GitHub Latest |
+| [Chrome](../.github/workflows/release-chrome.yml) | `manifest.json`、`package.json` 和 `package-lock.json` 的项目版本 | `chrome-vX.Y.Z` | Chrome ZIP，提交 Chrome Web Store 审核，保留桌面版的 Latest 标记 |
+
+BiliLoader 安装和检查更新时读取仓库的 Latest Release，并将标签与插件清单版本比对。因此桌面版保留 `vX.Y.Z` 标签，Chrome 使用单独的标签前缀。发布桌面插件时不会构建 Chrome ZIP 或调用商店 API。
+
+两条工作流共用依赖安装、类型检查和单元测试。桌面版只打包 CPU 推理组件，校验插件 ZIP 的 50 MiB 限制和每个原生包的下载上限。Chrome 版校验商店包不含开发文件。手动运行任一工作流时默认只生成 Actions 构建产物。
+
+桌面预发布标签应与插件清单完整匹配，例如清单版本 `0.5.0-beta.1` 对应 `v0.5.0-beta.1`。Chrome 预发布保留数字清单版本，例如 `0.5.0` 对应 `chrome-v0.5.0-beta.1`。预发布不会更新 Latest 或自动提交商店。
 
 ### 首次启用 Chrome Web Store 自动发布步骤
 
@@ -154,4 +160,4 @@ npm run install:bililoader
 3. 在 GitHub 仓库 **Settings → Secrets and variables → Actions** 中配置：
    - Variables（或 Secrets）：`CWS_EXTENSION_ID`、`CWS_PUBLISHER_ID`
    - Secret：`CWS_SERVICE_ACCOUNT_JSON`（完整的 Service Account JSON 内容）
-4. 之后每次推送新版本标签（如 `git tag -s v0.4.1 && git push origin main v0.4.1`），CI 即自动发布 GitHub Release 并提交 Chrome Web Store 审核；也可用 Actions 手动触发选择 `default`（过审自动发布）/ `staged`（过审暂存待手动放行）/ `upload-only`（仅上传草稿）。
+4. 之后推送 Chrome 正式版标签时，CI 会上传并提交审核。也可以在 **Release BiliSkip for Chrome** 中勾选 `publish_cws`，选择 `default`（过审自动发布）、`staged`（过审暂存）或 `upload-only`（仅上传草稿）。未配置凭据时，标签构建会跳过商店提交并保留 GitHub Release。

@@ -1,0 +1,25 @@
+name: Prepare BiliSkip release
+description: Install locked dependencies and run the shared checks for either release target.
+runs:
+  using: composite
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+        cache: 'npm'
+
+    - name: Install dependencies
+      env:
+        # The desktop worker uses CPU only. Skip the optional Linux CUDA and TensorRT binaries.
+        ONNXRUNTIME_NODE_INSTALL: skip
+      shell: bash
+      run: npm ci
+
+    - name: Typecheck
+      shell: bash
+      run: npm run typecheck
+
+    - name: Run unit tests
+      shell: bash
+      run: npm test
