@@ -85,6 +85,9 @@ jobs:
           '
 
       - name: Install dependencies
+        env:
+          # The desktop worker uses CPU only. Skip the optional Linux CUDA and TensorRT binaries.
+          ONNXRUNTIME_NODE_INSTALL: skip
         run: npm ci
 
       - name: Typecheck
@@ -146,6 +149,16 @@ jobs:
           test -f dist-bililoader/manifest.json
           test -f dist-bililoader/defaults.json
           test -f dist-bililoader/ort-runtime-manifest.json
+          node --experimental-strip-types --input-type=module <<'NODE'
+            import { readFileSync } from 'node:fs';
+            import { MAX_NATIVE_RUNTIME_BYTES } from './src/bililoader/native-runtime.ts';
+            const { targets } = JSON.parse(readFileSync('dist-bililoader/ort-runtime-manifest.json', 'utf8'));
+            for (const { file, size } of Object.values(targets)) {
+              if (size > MAX_NATIVE_RUNTIME_BYTES) {
+                throw new Error(`${file} (${size} bytes) exceeds plugin download limit (${MAX_NATIVE_RUNTIME_BYTES} bytes)`);
+              }
+            }
+          NODE
           if [ -d dist-bililoader/ort-node ]; then
             echo "::error::Portable BiliLoader bundle must not contain ort-node/"
             exit 1
